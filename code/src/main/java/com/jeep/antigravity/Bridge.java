@@ -163,17 +163,46 @@ final class Bridge {
         });
     }
 
-    /** A picture of a saved conversation by its reference (ccimg:…), read from the bridge; null when it cannot be. */
+    /** A picture of a saved conversation by its reference (ccimg:…), streamed raw from the bridge; null when it cannot be. */
     byte[] image(String ref) {
         String[] p = ref.split(":");
         if (p.length != 4) return null;
-        Object[] r = exchange("GET", "/image?id=" + android.net.Uri.encode(p[1]) + "&at=" + p[2] + "&n=" + p[3], null);
+        String query = "?id=" + android.net.Uri.encode(p[1]) + "&at=" + p[2] + "&n=" + p[3];
+        try (Answer a = send("GET", "/image/raw" + query, null, 0, null, 30_000)) {
+            if (a.status == 200) return readRawBytes(a);
+            if (a.status != 404) return null;
+        } catch (IOException ignored) {
+            return null;
+        }
+        // Fallback for older bridges without /image/raw.
+        Object[] r = exchange("GET", "/image" + query, null);
         if ((int) r[0] != 200) return null;
         try {
             return android.util.Base64.decode(new JSONObject((String) r[1]).optString("data"), android.util.Base64.DEFAULT);
         } catch (JSONException | IllegalArgumentException e) {
             return null;
         }
+    }
+
+    private static byte[] readRawBytes(Answer a) throws IOException {
+        if (a.length > (20L << 20)) throw new IOException("image too large");
+        if (a.length >= 0) {
+            byte[] buf = new byte[(int) a.length];
+            int off = 0;
+            while (off < buf.length) {
+                int n = a.in.read(buf, off, buf.length - off);
+                if (n < 0) throw new EOFException();
+                off += n;
+            }
+            return buf;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] tmp = new byte[65536];
+        for (int n; (n = a.in.read(tmp)) > 0; ) {
+            if (out.size() + n > (20 << 20)) throw new IOException("image too large");
+            out.write(tmp, 0, n);
+        }
+        return out.toByteArray();
     }
 
     /** Opens a streaming POST to the bridge (raw body, ended by shutdownOutput()). */
@@ -420,6 +449,7 @@ final class Bridge {
      * at once; one that does not answer gets three tries, so a busy bridge is not taken for a dead one.
      */
     private String isUp() {
+        if (!new java.io.File(socket).exists()) return "no bridge was running";
         int status = 0;
         String error = "";
         for (int i = 0; i < 3; i++) {
@@ -432,7 +462,7 @@ final class Bridge {
             if (status == REFUSED && !new java.io.File(socket).exists()) return "no bridge was running";
             if (status == REFUSED && userland.bridgePid() == 0) return "no bridge was running, its socket left";
             if (status == REFUSED) error = (String) health[1];
-            try { Thread.sleep(150); } catch (InterruptedException e) { return "interrupted"; }
+            try { Thread.sleep(100); } catch (InterruptedException e) { return "interrupted"; }
         }
         return status == REFUSED ? "nothing took the connection on the socket, three times (" + error + ")"
                 : status == -2 ? "the running bridge did not answer within 1.5 s, three times"
@@ -444,7 +474,7 @@ final class Bridge {
         long start = android.os.SystemClock.elapsedRealtime();
         long end = start + 30_000;
         while (!closed && android.os.SystemClock.elapsedRealtime() < end) {
-            try { Thread.sleep(android.os.SystemClock.elapsedRealtime() - start < 2000 ? 50 : 100); } catch (InterruptedException e) { return "timeout"; }
+            try { Thread.sleep(android.os.SystemClock.elapsedRealtime() - start < 2000 ? 15 : 80); } catch (InterruptedException e) { return "timeout"; }
             if (isCurrent(exchange("GET", "/health", null), notStarted)) return "ok";
         }
         return "timeout";

@@ -9,8 +9,8 @@ android {
         // 28: agy and the userland's programs run from this app's files, which Android
         // allows only to apps targeting 28 or lower (as Termux does).
         targetSdk 28
-        versionCode 9
-        versionName '0.1.7-root'
+        versionCode 10
+        versionName '0.1.8-root'
         manifestPlaceholders = [appLabel: '@string/app_name']
         if (System.getenv('AGY_LOCAL')) {
             applicationIdSuffix '.local'

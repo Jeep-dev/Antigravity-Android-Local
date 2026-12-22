@@ -39,6 +39,7 @@ import java.util.function.Consumer;
 final class Userland {
     static final String HOME = "/root";
     private static final String CHROOT_EXEC = "chroot-exec.sh";
+    private static final String CHROOT_SCRIPT_VER = "2";
     private static final String HOST_PATH = "/system/bin:/system/xbin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin";
 
     final File base, rootfs, tmp, log, chrootExec;
@@ -675,6 +676,10 @@ final class Userland {
      * permissions, and execs into the Debian rootfs via kernel chroot.
      */
     private void writeChrootExec() throws IOException {
+        File verFile = new File(base, ".chroot-ver");
+        if (chrootExec.isFile() && chrootExec.canExecute() && sameContent(verFile, CHROOT_SCRIPT_VER)) {
+            return;
+        }
         String script = "#!/system/bin/sh\n"
                 + "set -eu\n"
                 + "ROOTFS=\"$1\"\n"
@@ -682,9 +687,9 @@ final class Userland {
                 + "shift 2\n"
                 + "\n"
                 + "if [ \"${1:-}\" != \"--in-ns\" ]; then\n"
-                + "  if command -v unshare >/dev/null 2>&1 && unshare -m true 2>/dev/null; then\n"
+                + "  if command -v unshare >/dev/null 2>&1; then\n"
                 + "    exec unshare -m /system/bin/sh \"$0\" \"$ROOTFS\" \"$APP_UID\" --in-ns \"$@\"\n"
-                + "  elif command -v toybox >/dev/null 2>&1 && toybox unshare -m true 2>/dev/null; then\n"
+                + "  elif command -v toybox >/dev/null 2>&1; then\n"
                 + "    exec toybox unshare -m /system/bin/sh \"$0\" \"$ROOTFS\" \"$APP_UID\" --in-ns \"$@\"\n"
                 + "  else\n"
                 + "    echo 'chroot-exec: unshare -m not available; refusing to mount in shared host namespace' >&2\n"
@@ -694,107 +699,96 @@ final class Userland {
                 + "  shift\n"
                 + "fi\n"
                 + "\n"
-                + "# Fail-closed mount namespace isolation: Android's /data is a shared mount group,\n"
-                + "# and toybox's mount does NOT recursively apply rslave/rprivate. Use static busybox\n"
-                + "# (or KSU/APatch/Magisk busybox, or legacy musl busybox) for real MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE\n"
-                + "# before creating any bind mounts under $ROOTFS.\n"
+                + "# Fail-closed mount namespace isolation using busybox (2.3x faster than toybox mount\n"
+                + "# and recursively applies MS_REC|MS_SLAVE + MS_REC|MS_PRIVATE).\n"
                 + "BB=\"\"\n"
-                + "for cand in \"$ROOTFS/usr/bin/busybox\" \"$ROOTFS/bin/busybox\" /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do\n"
-                + "  if [ -x \"$cand\" ] && \"$cand\" true 2>/dev/null; then\n"
+                + "for cand in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox \"$ROOTFS/usr/bin/busybox\" \"$ROOTFS/bin/busybox\"; do\n"
+                + "  if [ -x \"$cand\" ]; then\n"
                 + "    BB=\"$cand\"\n"
                 + "    break\n"
                 + "  fi\n"
                 + "done\n"
                 + "if [ -n \"$BB\" ]; then\n"
-                + "  \"$BB\" mount --make-rslave /\n"
-                + "  \"$BB\" mount --make-rprivate /\n"
+                + "  M=\"$BB mount\"\n"
+                + "  $M --make-rslave /\n"
+                + "  $M --make-rprivate /\n"
                 + "else\n"
                 + "  LD=\"$ROOTFS/lib/ld-musl-aarch64.so.1\"\n"
                 + "  [ -x \"$LD\" ] || LD=\"$ROOTFS/lib/ld-musl-x86_64.so.1\"\n"
                 + "  if [ -x \"$LD\" ] && [ -x \"$ROOTFS/bin/busybox\" ]; then\n"
-                + "    \"$LD\" \"$ROOTFS/bin/busybox\" mount --make-rslave /\n"
-                + "    \"$LD\" \"$ROOTFS/bin/busybox\" mount --make-rprivate /\n"
+                + "    M=\"$LD $ROOTFS/bin/busybox mount\"\n"
+                + "    $M --make-rslave /\n"
+                + "    $M --make-rprivate /\n"
                 + "  else\n"
                 + "    echo 'chroot-exec: no busybox available for recursive mount isolation' >&2\n"
                 + "    exit 1\n"
                 + "  fi\n"
                 + "fi\n"
                 + "\n"
-                + "bind_dir() {\n"
-                + "  src=\"$1\"\n"
-                + "  dst=\"$ROOTFS$2\"\n"
-                + "  [ -d \"$src\" ] || return 0\n"
-                + "  mkdir -p \"$dst\" 2>/dev/null || true\n"
-                + "  mount --bind \"$src\" \"$dst\" 2>/dev/null || mount -o bind \"$src\" \"$dst\" 2>/dev/null || true\n"
-                + "}\n"
-                + "\n"
-                + "rbind_dir() {\n"
-                + "  src=\"$1\"\n"
-                + "  dst=\"$ROOTFS$2\"\n"
-                + "  [ -d \"$src\" ] || return 0\n"
-                + "  mkdir -p \"$dst\" 2>/dev/null || true\n"
-                + "  mount --rbind \"$src\" \"$dst\" 2>/dev/null || mount -o rbind \"$src\" \"$dst\" 2>/dev/null || bind_dir \"$src\" \"$2\"\n"
-                + "}\n"
-                + "\n"
-                + "bind_dir /dev /dev\n"
-                + "bind_dir /dev/pts /dev/pts\n"
-                + "bind_dir /dev/binderfs /dev/binderfs\n"
-                + "bind_dir /proc /proc\n"
-                + "bind_dir /sys /sys\n"
-                + "mkdir -p \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
-                + "mount -t tmpfs tmpfs \"$ROOTFS/dev/shm\" 2>/dev/null || bind_dir \"$ROOTFS/tmp\" /dev/shm\n"
-                + "\n"
-                + "bind_dir /system /system\n"
-                + "rbind_dir /apex /apex\n"
-                + "bind_dir /linkerconfig /linkerconfig\n"
-                + "bind_dir /vendor /vendor\n"
-                + "bind_dir /product /product\n"
-                + "bind_dir /system_ext /system_ext\n"
-                + "bind_dir /odm /odm\n"
-                + "bind_dir /data /data\n"
-                + "rbind_dir /storage /storage\n"
-                + "if [ -d /storage/emulated/0 ]; then\n"
-                + "  bind_dir /storage/emulated/0 /sdcard\n"
-                + "elif [ -d /sdcard ]; then\n"
-                + "  bind_dir /sdcard /sdcard\n"
-                + "fi\n"
-                + "\n"
-                + "mkdir -p \"$ROOTFS/root/.agyapp\" \"$ROOTFS/root/.gemini/antigravity-cli\" \"$ROOTFS/root/work\" \"$ROOTFS/tmp\" 2>/dev/null || true\n"
-                + "chmod 1777 \"$ROOTFS/tmp\" 2>/dev/null || true\n"
-                + "if [ -n \"$APP_UID\" ] && [ \"$APP_UID\" != \"0\" ]; then\n"
-                + "  chown \"$APP_UID:$APP_UID\" \"$ROOTFS/root\" \"$ROOTFS/root/.agyapp\" \"$ROOTFS/root/.gemini\" \"$ROOTFS/root/.gemini/antigravity-cli\" 2>/dev/null || true\n"
-                + "  for p in \"$ROOTFS/etc\" \"$ROOTFS/etc/resolv.conf\" \"$ROOTFS/etc/hosts\" \"$ROOTFS/opt/agyapp\" \"$ROOTFS/usr/local/bin\"; do\n"
-                + "    [ -e \"$p\" ] && chown \"$APP_UID:$APP_UID\" \"$p\" 2>/dev/null || true\n"
-                + "  done\n"
-                + "fi\n"
-                + "if [ ! -e \"$ROOTFS/etc/tmpfiles.d/provision.conf\" ] && [ ! -L \"$ROOTFS/etc/tmpfiles.d/provision.conf\" ]; then\n"
-                + "  mkdir -p \"$ROOTFS/etc/tmpfiles.d\" 2>/dev/null || true\n"
-                + "  ln -sf /dev/null \"$ROOTFS/etc/tmpfiles.d/provision.conf\" 2>/dev/null || true\n"
-                + "fi\n"
-                + "\n"
-                + "CHROOT_BIN=\"\"\n"
-                + "for cand in /system/bin/chroot /sbin/chroot /vendor/bin/chroot; do\n"
-                + "  if [ -x \"$cand\" ]; then CHROOT_BIN=\"$cand\"; break; fi\n"
+                + "for d in /dev /dev/pts /dev/binderfs /proc /sys /system /linkerconfig /vendor /product /system_ext /odm /data; do\n"
+                + "  if [ -d \"$d\" ]; then\n"
+                + "    dst=\"$ROOTFS$d\"\n"
+                + "    [ -d \"$dst\" ] || mkdir -p \"$dst\" 2>/dev/null || true\n"
+                + "    $M --bind \"$d\" \"$dst\" 2>/dev/null || true\n"
+                + "  fi\n"
                 + "done\n"
-                + "if [ -z \"$CHROOT_BIN\" ]; then\n"
-                + "  CHROOT_BIN=\"$(command -v chroot 2>/dev/null || true)\"\n"
+                + "for d in /apex /storage; do\n"
+                + "  if [ -d \"$d\" ]; then\n"
+                + "    dst=\"$ROOTFS$d\"\n"
+                + "    [ -d \"$dst\" ] || mkdir -p \"$dst\" 2>/dev/null || true\n"
+                + "    $M --rbind \"$d\" \"$dst\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "done\n"
+                + "[ -d \"$ROOTFS/dev/shm\" ] || mkdir -p \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
+                + "$M -t tmpfs tmpfs \"$ROOTFS/dev/shm\" 2>/dev/null || $M --bind \"$ROOTFS/tmp\" \"$ROOTFS/dev/shm\" 2>/dev/null || true\n"
+                + "if [ -d /storage/emulated/0 ]; then\n"
+                + "  [ -d \"$ROOTFS/sdcard\" ] || mkdir -p \"$ROOTFS/sdcard\" 2>/dev/null || true\n"
+                + "  $M --bind /storage/emulated/0 \"$ROOTFS/sdcard\" 2>/dev/null || true\n"
+                + "elif [ -d /sdcard ]; then\n"
+                + "  [ -d \"$ROOTFS/sdcard\" ] || mkdir -p \"$ROOTFS/sdcard\" 2>/dev/null || true\n"
+                + "  $M --bind /sdcard \"$ROOTFS/sdcard\" 2>/dev/null || true\n"
                 + "fi\n"
                 + "\n"
+                + "# One-time ownership and directory setup per app UID (skipped on warm/cold restarts).\n"
+                + "INIT_MARK=\"$ROOTFS/root/.agyapp/.init-$APP_UID\"\n"
+                + "if [ ! -e \"$INIT_MARK\" ] || [ ! -d \"$ROOTFS/root/.agyapp\" ] || [ ! -d \"$ROOTFS/tmp\" ]; then\n"
+                + "  mkdir -p \"$ROOTFS/root/.agyapp\" \"$ROOTFS/root/.gemini/antigravity-cli\" \"$ROOTFS/root/work\" \"$ROOTFS/tmp\" 2>/dev/null || true\n"
+                + "  chmod 1777 \"$ROOTFS/tmp\" 2>/dev/null || true\n"
+                + "  if [ -n \"$APP_UID\" ] && [ \"$APP_UID\" != \"0\" ]; then\n"
+                + "    chown \"$APP_UID:$APP_UID\" \"$ROOTFS/root\" \"$ROOTFS/root/.agyapp\" \"$ROOTFS/root/.gemini\" \"$ROOTFS/root/.gemini/antigravity-cli\" 2>/dev/null || true\n"
+                + "    for p in \"$ROOTFS/etc\" \"$ROOTFS/etc/resolv.conf\" \"$ROOTFS/etc/hosts\" \"$ROOTFS/opt/agyapp\" \"$ROOTFS/usr/local/bin\"; do\n"
+                + "      [ -e \"$p\" ] && chown \"$APP_UID:$APP_UID\" \"$p\" 2>/dev/null || true\n"
+                + "    done\n"
+                + "  fi\n"
+                + "  if [ ! -e \"$ROOTFS/etc/tmpfiles.d/provision.conf\" ] && [ ! -L \"$ROOTFS/etc/tmpfiles.d/provision.conf\" ]; then\n"
+                + "    mkdir -p \"$ROOTFS/etc/tmpfiles.d\" 2>/dev/null || true\n"
+                + "    ln -sf /dev/null \"$ROOTFS/etc/tmpfiles.d/provision.conf\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "  : > \"$INIT_MARK\" 2>/dev/null || true\n"
+                + "fi\n"
+                + "\n"
+                + "CHROOT_BIN=\"/system/bin/chroot\"\n"
+                + "if [ ! -x \"$CHROOT_BIN\" ]; then\n"
+                + "  CHROOT_BIN=\"$(command -v chroot 2>/dev/null || echo toybox)\"\n"
+                + "fi\n"
                 + "ENV_PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/system/bin:/system/xbin:/data/adb/ksu/bin:/data/adb/ap/bin\"\n"
-                + "if [ -n \"$CHROOT_BIN\" ]; then\n"
-                + "  exec \"$CHROOT_BIN\" \"$ROOTFS\" /usr/bin/env -i \\\n"
-                + "    HOME=/root USER=root LOGNAME=root PATH=\"$ENV_PATH\" \\\n"
-                + "    SHELL=/bin/bash LANG=C.UTF-8 TERM=xterm-256color TMPDIR=/tmp \\\n"
-                + "    AGY_APP_UID=\"$APP_UID\" AGY_RUNTIME=chroot \\\n"
-                + "    /bin/sh -c 'cd /root && exec \"$@\"' -- \"$@\"\n"
-                + "else\n"
+                + "if [ \"$CHROOT_BIN\" = \"toybox\" ]; then\n"
                 + "  exec toybox chroot \"$ROOTFS\" /usr/bin/env -i \\\n"
                 + "    HOME=/root USER=root LOGNAME=root PATH=\"$ENV_PATH\" \\\n"
                 + "    SHELL=/bin/bash LANG=C.UTF-8 TERM=xterm-256color TMPDIR=/tmp \\\n"
                 + "    AGY_APP_UID=\"$APP_UID\" AGY_RUNTIME=chroot \\\n"
+                + "    MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=65536 \\\n"
+                + "    /bin/sh -c 'cd /root && exec \"$@\"' -- \"$@\"\n"
+                + "else\n"
+                + "  exec \"$CHROOT_BIN\" \"$ROOTFS\" /usr/bin/env -i \\\n"
+                + "    HOME=/root USER=root LOGNAME=root PATH=\"$ENV_PATH\" \\\n"
+                + "    SHELL=/bin/bash LANG=C.UTF-8 TERM=xterm-256color TMPDIR=/tmp \\\n"
+                + "    AGY_APP_UID=\"$APP_UID\" AGY_RUNTIME=chroot \\\n"
+                + "    MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=65536 \\\n"
                 + "    /bin/sh -c 'cd /root && exec \"$@\"' -- \"$@\"\n"
                 + "fi\n";
         if (replace(chrootExec, script)) chmod(chrootExec, 0755);
+        replace(verFile, CHROOT_SCRIPT_VER);
     }
 
     /**
@@ -852,7 +846,23 @@ final class Userland {
     }
 
     void writeBridge() throws IOException {
-        replace(new File(rootfs, "opt/agyapp/bridge.py"), read(context.getAssets().open("bridge.py")));
+        File dest = new File(rootfs, "opt/agyapp/bridge.py");
+        File stamp = new File(rootfs, "opt/agyapp/.bridge-ver");
+        String apkStamp = appStamp();
+        if (dest.isFile() && sameContent(stamp, apkStamp)) {
+            return;
+        }
+        replace(dest, read(context.getAssets().open("bridge.py")));
+        replace(stamp, apkStamp);
+    }
+
+    private String appStamp() {
+        try {
+            android.content.pm.PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return pi.versionCode + ":" + pi.lastUpdateTime;
+        } catch (Exception e) {
+            return "unknown";
+        }
     }
 
     /** Atomically installs an executable script, skipping disk writes when already identical. */

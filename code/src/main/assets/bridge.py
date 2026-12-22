@@ -36,7 +36,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 17  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 18  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -129,6 +129,8 @@ def read_json_cached(path, default):
             return data if isinstance(data, type(default)) else default
     data = read_json(path, default)
     with _json_cache_lock:
+        if len(_json_cache) >= 48 and path not in _json_cache:
+            _json_cache.pop(next(iter(_json_cache)))
         _json_cache[path] = (key, data)
     return data
 
@@ -196,10 +198,36 @@ def wake_notify():
         wake_cond.notify_all()
 
 
+_libc = None
+_libc_checked = False
+
+
+def _trim_memory(collect=False):
+    """Returns freed heap arenas back to the OS under Linux glibc to keep resident RAM low."""
+    global _libc, _libc_checked
+    if collect:
+        import gc
+        gc.collect()
+    if not _libc_checked:
+        _libc_checked = True
+        try:
+            import ctypes
+            lib = ctypes.CDLL('libc.so.6')
+            if hasattr(lib, 'malloc_trim'):
+                _libc = lib
+        except (OSError, AttributeError):
+            _libc = None
+    if _libc is not None:
+        try:
+            _libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
 class Hub:
     """Numbered events for the app; a reconnecting client asks for those after its last one."""
 
-    def __init__(self, keep=4000):
+    def __init__(self, keep=600):
         self.events = []
         self.seq = 0
         self.keep = keep
@@ -209,7 +237,7 @@ class Hub:
         with self.cond:
             self.seq += 1
             self.events.append({'seq': self.seq, 'chat': chat, 'kind': kind, 'data': data})
-            if len(self.events) > self.keep + 512:
+            if len(self.events) > self.keep + 128:
                 del self.events[:len(self.events) - self.keep]
             self.cond.notify_all()
 
@@ -2481,11 +2509,12 @@ def chat_of_session(session_id):
 
 def reaper():
     """Logs a running turn with no output for a minute and the bridge itself having been paused
-    (frozen by the system: it did not run for a while); starts agy ahead while nothing runs, so a
-    first message does not wait for it."""
+    (frozen by the system: it did not run for a while); releases idle caches and glibc arenas."""
     tick = time.monotonic()
+    loops = 0
     while True:
         time.sleep(5)
+        loops += 1
         try:
             _ensure_app_dirs_owner()
             now = time.monotonic()
@@ -2493,20 +2522,27 @@ def reaper():
                 log('bridge was paused for %ds (frozen by the system?)' % (now - tick - 5))
             tick = now
             live = all_chats()
+            any_running = False
             for chat in live:
-                if chat.running and not chat.quiet_logged and time.time() - chat.last_out > 60:
-                    chat.quiet_logged = True
-                    log('chat %s: no output from agy for 60s' % (chat.key or chat.session_id or '-')[:8])
-            if not any(c.running for c in live) and not agy.busy():
+                if chat.running:
+                    any_running = True
+                    if not chat.quiet_logged and time.time() - chat.last_out > 60:
+                        chat.quiet_logged = True
+                        log('chat %s: no output from agy for 60s' % (chat.key or chat.session_id or '-')[:8])
+            if not any_running and not agy.busy():
                 if agy.restart_reason:
                     agy.stop(agy.restart_reason)
                 elif agy.alive() and time.time() - agy.used > IDLE_STOP:
                     agy.stop('unused for %d minutes' % (IDLE_STOP // 60))
             voice_dictator.reap()
+            evicted = False
             with chats_lock:
-                cutoff = time.time() - IDLE_STOP
+                cutoff = time.time() - 120
                 for sid in [sid for sid, c in loose.items() if not c.running and c.used < cutoff]:
                     loose.pop(sid, None)
+                    evicted = True
+            if evicted or loops % 3 == 0:
+                _trim_memory(collect=evicted)
         except Exception:
             import traceback
             log('reaper error:\n%s' % traceback.format_exc())
@@ -2861,19 +2897,28 @@ def add_images(session_id, transcript):
         n += 1
 
 
-def session_image(session_id, n, k):
+def _find_image_file(session_id, n, k):
     if not safe_id(session_id):
         return None
+    target = '%d-%d' % (n, k)
     for name in image_files(session_id):
-        if name.split('.')[0] == '%d-%d' % (n, k):
+        if name.split('.')[0] == target:
             mime = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}.get(name.rsplit('.', 1)[-1], 'image/png')
-            import base64
-            try:
-                with open(os.path.join(IMAGES_DIR, session_id, name), 'rb') as f:
-                    return mime, base64.b64encode(f.read()).decode('ascii')
-            except OSError:
-                return None
+            return os.path.join(IMAGES_DIR, session_id, name), mime
     return None
+
+
+def session_image(session_id, n, k):
+    found = _find_image_file(session_id, n, k)
+    if not found:
+        return None
+    path, mime = found
+    import base64
+    try:
+        with open(path, 'rb') as f:
+            return mime, base64.b64encode(f.read()).decode('ascii')
+    except OSError:
+        return None
 
 
 refreshing_history = set()
@@ -2970,6 +3015,8 @@ def _session_body_text(session_id):
     body = '\n'.join(texts)
     body_lower = body.lower()
     with _search_lock:
+        if len(_search_cache) >= 24 and session_id not in _search_cache:
+            _search_cache.pop(next(iter(_search_cache)))
         _search_cache[session_id] = (sig, body, body_lower)
     return body, body_lower
 
@@ -4514,6 +4561,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {'error': 'not found'})
         self.reply(200, {'type': found[0], 'data': found[1]})
 
+    def get_image_raw(self, q):
+        found = _find_image_file(q.get('id'), int(q.get('at') or 0), int(q.get('n') or 0))
+        if not found:
+            return self.reply(404, {'error': 'not found'})
+        path, mime = found
+        try:
+            with open(path, 'rb') as f:
+                size = os.fstat(f.fileno()).st_size
+                self.status = 200
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(size))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.close_connection = True
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError:
+            if self.status is None:
+                return self.reply(404, {'error': 'not found'})
+
     def get_sessions(self, q):
         self.reply(200, {'sessions': list_sessions()})
 
@@ -4758,7 +4829,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # Where each request goes: the path to the method answering it, given the query (GET) or the
     # body (POST). /upload is not here: its body is the file, read as it is streamed to disk.
-    GET = {'/health': get_health, '/wake': get_wake, '/events': get_events, '/image': get_image, '/sessions': get_sessions,
+    GET = {'/health': get_health, '/wake': get_wake, '/events': get_events, '/image': get_image, '/image/raw': get_image_raw, '/sessions': get_sessions,
            '/search': get_search, '/history': get_history, '/config': get_config, '/launch': get_launch,
            '/memory': get_memory, '/dirs': get_dirs, '/account': get_account, '/usage': get_usage}
     POST = {'/context': post_context, '/send': post_send, '/open': post_open, '/launch': post_launch,
@@ -5164,8 +5235,12 @@ def main():
         log('exit pid %d: cannot listen on %s: %s' % (os.getpid(), args.socket, e))
         sys.exit('cannot listen on %s: %s' % (args.socket, e))
     def startup_warm():
-        warm()
         find_models()
+        # Let immediate app /history and session/load calls run first instead of stalling agy for 3+ s.
+        time.sleep(1.5)
+        if agy.primed_gen == agy.gen or agy.busy() or any(c.running or c.loaded for c in all_chats()):
+            return
+        warm()
     threading.Thread(target=reaper, daemon=True).start()
     if _peercred_enabled():
         threading.Thread(target=_owner_watcher, daemon=True).start()

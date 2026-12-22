@@ -493,7 +493,7 @@ public final class BridgeService extends Service {
                 connectedOnce = true;
             }
             try {
-                Thread.sleep(connectedOnce ? 500 : 100);
+                Thread.sleep(connectedOnce ? 500 : 20);
             } catch (InterruptedException e) {
                 return;
             }
