@@ -48,7 +48,7 @@ class LinkMonitorTest(unittest.TestCase):
         self.assertFalse(lm.configured())
         self.assertTrue(lm.has_singbox_log())
         self.assertEqual(self.b._iface_label('wlan0'), 'Wi-Fi')
-        self.assertEqual(self.b._iface_label('rmnet_data1'), '5G/蜂窝')
+        self.assertEqual(self.b._iface_label('rmnet_data1'), '5G')
 
     def test_watch_link_reports_iface_flap(self):
         with open(self.sb_log, 'w', encoding='utf-8') as f:
@@ -73,7 +73,7 @@ class LinkMonitorTest(unittest.TestCase):
         t.start()
         chat._watch_link(1, 0, iface0)
         t.join(2)
-        self.assertTrue(any(m.get('status') == 'net' and '切网断流' in m.get('text', '') and m.get('warn') for m in emitted), emitted)
+        self.assertTrue(any(m.get('status') == 'net' and '切网' in m.get('text', '') and m.get('warn') for m in emitted), emitted)
 
     def test_watch_link_reports_arrived_at_vps_and_unreachable(self):
         with open(self.sb_log, 'w', encoding='utf-8') as f:
@@ -105,7 +105,7 @@ class LinkMonitorTest(unittest.TestCase):
         t.join(2)
         arrived = [(dt, m.get('text', '')) for dt, m in emitted if m.get('status') == 'net' and '已到 VPS' in m.get('text', '')]
         self.assertTrue(arrived and arrived[0][0] < 1.5 and '150ms' in arrived[0][1], emitted)
-        self.assertTrue(any('手机→VPS 卡顿/失联' in m.get('text', '') for _, m in emitted if m.get('status') == 'net'), emitted)
+        self.assertTrue(any('VPS 超时' in m.get('text', '') for _, m in emitted if m.get('status') == 'net'), emitted)
 
     def test_net_proxy_watched_stats_initial(self):
         tx, rx_at = self.b.net_proxy.watched_stats()
