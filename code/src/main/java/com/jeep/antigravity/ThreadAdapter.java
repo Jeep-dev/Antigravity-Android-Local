@@ -1173,13 +1173,10 @@ final class ThreadAdapter extends RecyclerView.Adapter<ThreadAdapter.Holder> {
         h.elapsed = Ui.text(c, "", 12.5f, R.color.text3);
         h.elapsed.setFontFeatureSettings("tnum");
         row.addView(h.elapsed);
-        h.detail = Ui.text(c, "", 12f, R.color.text3);
-        h.detail.setFontFeatureSettings("tnum");
-        h.detail.setSingleLine(true);
-        h.detail.setEllipsize(TextUtils.TruncateAt.END);
-        h.detail.setPadding(Ui.dp(c, 6), 0, 0, 0);
-        row.addView(h.detail);
         h.box.addView(row, Ui.wrap());
+        h.detail = Ui.text(c, "", 12.5f, R.color.text3);
+        h.detail.setPadding(Ui.dp(c, 30), Ui.dp(c, 4), 0, 0);
+        h.box.addView(h.detail);
         h.box.setOnClickListener(v -> {
             if (!Themes.showThinking(c)) return;
             Chat.Block b = streamingThinking();
@@ -1208,10 +1205,15 @@ final class ThreadAdapter extends RecyclerView.Adapter<ThreadAdapter.Holder> {
         long secs = (now - (chat.startedAt == 0 ? now : chat.startedAt)) / 1000;
         String el = secs > 0 ? secs + "s" : "";
         if (!el.contentEquals(h.elapsed.getText())) h.elapsed.setText(el);
-        String detail = chat.detail; // retries / live VPS link status
-        String shown = detail.isEmpty() ? "" : (el.isEmpty() ? detail : "· " + detail);
-        if (!shown.contentEquals(h.detail.getText())) h.detail.setText(shown);
-        int vis = shown.isEmpty() ? View.GONE : View.VISIBLE;
+        int stateColor = Ui.color(c, chat.netState == 1 ? R.color.ok : chat.netState == 2 ? R.color.warn : R.color.accent);
+        if (h.glyph.getCurrentTextColor() != stateColor) {
+            h.glyph.setTextColor(stateColor);
+            View pill = (View) h.glyph.getParent();
+            pill.setBackground(Ui.round(Themes.alpha(stateColor, Themes.dark(c) ? 0.14f : 0.08f), Ui.dp(c, 14)));
+        }
+        String detail = chat.detail; // retries only
+        if (!detail.contentEquals(h.detail.getText())) h.detail.setText(detail);
+        int vis = detail.isEmpty() ? View.GONE : View.VISIBLE;
         if (h.detail.getVisibility() != vis) h.detail.setVisibility(vis);
         int col = Ui.color(c, detail.isEmpty() || !chat.detailWarn ? R.color.text3 : R.color.warn);
         if (h.detail.getCurrentTextColor() != col) h.detail.setTextColor(col);

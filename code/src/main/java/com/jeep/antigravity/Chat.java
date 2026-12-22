@@ -94,6 +94,8 @@ final class Chat {
     long startedAt, lastEvent;
     String verb = VERBS[0], detail = "";
     boolean detailWarn;
+    /** Live link state for the status pill tint: 0 default/accent, 1 arrived at VPS (ok), 2 stall/flap (warn). */
+    int netState;
     String draft = "";
     final List<Attachment> attachments = new ArrayList<>();
 
@@ -312,8 +314,14 @@ final class Chat {
             detailWarn = true;
         } else if ("status".equals(sub)) {
             String st = d.optString("status");
-            if ("requesting".equals(st)) { detail = ""; detailWarn = false; }
-            else if ("net".equals(st)) { detail = d.optString("text", ""); detailWarn = d.optBoolean("warn", false); }
+            if ("requesting".equals(st)) { detail = ""; detailWarn = false; netState = 0; }
+            else if ("net".equals(st)) {
+                String txt = d.optString("text", "");
+                boolean warn = d.optBoolean("warn", false);
+                if (warn) netState = 2;
+                else if (txt.startsWith("已到 VPS")) netState = 1;
+                else if (netState == 0) netState = 0;
+            }
         } else if ("compact_boundary".equals(sub)) {
             Msg m = new Msg(Msg.DIVIDER);
             m.text = "上下文已压缩";
@@ -325,6 +333,7 @@ final class Chat {
     private void streamEvent(JSONObject d) {
         detail = "";
         detailWarn = false;
+        netState = 0;
         JSONObject e = d.optJSONObject("event");
         if (e == null) return;
         Msg m = reply(true);
@@ -418,6 +427,7 @@ final class Chat {
     private void assistant(JSONObject d) {
         detail = "";
         detailWarn = false;
+        netState = 0;
         JSONObject msg = d.optJSONObject("message");
         if (msg == null) return;
         Msg m = reply(true);
