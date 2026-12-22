@@ -111,6 +111,25 @@ class LinkMonitorTest(unittest.TestCase):
         self.assertEqual(tx, 0)
         self.assertEqual(rx_at, 0.0)
 
+    def test_config_loads_real_probe_file(self):
+        import json
+        probe_path = os.path.join(self.tmp.name, 'vps_probe.json')
+        with open(probe_path, 'w', encoding='utf-8') as f:
+            json.dump({'host': '127.0.0.1', 'port': 8443, 'path': '/abc/status', 'token': 'tok123'}, f)
+        lm = self.b.LinkMonitor(probe_file=probe_path, singbox_log=self.sb_log)
+        self.assertTrue(lm.configured())
+        self.assertEqual(lm._config(), ('127.0.0.1', 8443, '/abc/status', 'tok123'))
+
+    def test_latest_iface_finds_entry_older_than_64kb(self):
+        with open(self.sb_log, 'w', encoding='utf-8') as f:
+            f.write('+0000 2026-12-22 15:26:05 INFO network: updated default interface wlan0, index 24, vpn disabled\n')
+            f.write(('+0000 2026-12-22 15:30:00 INFO dns: noise line\n') * 3000)
+        lm = self.b.LinkMonitor(probe_file=os.path.join(self.tmp.name, 'missing.json'), singbox_log=self.sb_log)
+        self.assertEqual(lm.latest_iface(), ('2026-12-22 15:26:05', 'wlan0'))
+        with open(self.sb_log, 'a', encoding='utf-8') as f:
+            f.write('+0000 2026-12-22 15:31:00 INFO network: updated default interface rmnet_data1, index 17, vpn disabled\n')
+        self.assertEqual(lm.latest_iface(), ('2026-12-22 15:31:00', 'rmnet_data1'))
+
 
 if __name__ == '__main__':
     unittest.main()

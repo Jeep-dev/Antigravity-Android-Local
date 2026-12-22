@@ -890,6 +890,10 @@ class LinkMonitor:
         self._conn = None
         self._conn_key = None
         self._ssl_ctx = None
+        self._iface_lock = threading.Lock()
+        self._last_iface = None
+        self._log_ino = None
+        self._log_pos = 0
 
     def _probe_path(self):
         return self.probe_file if self.probe_file is not None else VPS_PROBE_FILE
@@ -898,8 +902,8 @@ class LinkMonitor:
         return self.singbox_log if self.singbox_log is not None else SINGBOX_LOG
 
     def _config(self):
-        cfg = read_json_cached(self._probe_path(), None)
-        if not isinstance(cfg, dict):
+        cfg = read_json_cached(self._probe_path(), {})
+        if not isinstance(cfg, dict) or not cfg:
             return None
         host = str(cfg.get('host') or '').strip()
         path = str(cfg.get('path') or '').strip()
@@ -919,18 +923,52 @@ class LinkMonitor:
         return os.path.isfile(self._log_path())
 
     def latest_iface(self):
-        """Returns (timestamp, iface_name) from the tail of sing-box.log, or None."""
+        """Returns (timestamp, iface_name) from sing-box.log (incremental forward scan after an
+        initial backward scan up to 8 MB), or None."""
         path = self._log_path()
         try:
-            with open(path, 'rb') as f:
-                f.seek(0, os.SEEK_END)
-                size = f.tell()
-                f.seek(max(0, size - 65536))
-                tail = f.read().decode('utf-8', 'replace')
+            st = os.stat(path)
         except OSError:
             return None
-        matches = _IFACE_RE.findall(tail)
-        return matches[-1] if matches else None
+        with self._iface_lock:
+            if self._log_ino == st.st_ino and st.st_size >= self._log_pos:
+                if st.st_size > self._log_pos:
+                    try:
+                        with open(path, 'rb') as f:
+                            f.seek(max(0, self._log_pos - 256))
+                            chunk = f.read(st.st_size - max(0, self._log_pos - 256)).decode('utf-8', 'replace')
+                        matches = _IFACE_RE.findall(chunk)
+                        if matches:
+                            self._last_iface = matches[-1]
+                        self._log_pos = st.st_size
+                    except OSError:
+                        pass
+                return self._last_iface
+            # Initial open or log rotation: scan backwards in chunks until the latest match is found.
+            found = None
+            try:
+                with open(path, 'rb') as f:
+                    end = st.st_size
+                    limit = max(0, end - 8 * 1024 * 1024)
+                    chunk_size = 256 * 1024
+                    overlap = b''
+                    pos = end
+                    while pos > limit:
+                        start = max(limit, pos - chunk_size)
+                        f.seek(start)
+                        data = f.read(pos - start) + overlap
+                        matches = _IFACE_RE.findall(data.decode('utf-8', 'replace'))
+                        if matches:
+                            found = matches[-1]
+                            break
+                        overlap = data[:512]
+                        pos = start
+            except OSError:
+                return self._last_iface
+            self._log_ino = st.st_ino
+            self._log_pos = st.st_size
+            self._last_iface = found
+            return found
 
     def _close_conn_locked(self):
         conn, self._conn, self._conn_key = self._conn, None, None
@@ -2393,6 +2431,7 @@ class Chat:
                 return True
             self.last_net_status = sig
             self.cc({'type': 'system', 'subtype': 'status', 'status': 'net', 'text': text, 'warn': bool(warn)})
+            log('chat %s: net status: %s' % ((self.key or self.session_id or '-')[:8], text))
             return True
 
     def _turn_waiting(self, turn):
