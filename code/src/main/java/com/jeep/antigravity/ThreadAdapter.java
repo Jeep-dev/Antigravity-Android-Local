@@ -1205,13 +1205,12 @@ final class ThreadAdapter extends RecyclerView.Adapter<ThreadAdapter.Holder> {
         long secs = (now - (chat.startedAt == 0 ? now : chat.startedAt)) / 1000;
         String el = secs > 0 ? secs + "s" : "";
         if (!el.contentEquals(h.elapsed.getText())) h.elapsed.setText(el);
-        String detail = chat.detail; // retries
+        String detail = chat.detail; // retries / live VPS link status
         if (!detail.contentEquals(h.detail.getText())) h.detail.setText(detail);
         int vis = detail.isEmpty() ? View.GONE : View.VISIBLE;
-        if (h.detail.getVisibility() != vis) {
-            h.detail.setVisibility(vis);
-            h.detail.setTextColor(Ui.color(c, detail.isEmpty() ? R.color.text3 : R.color.warn));
-        }
+        if (h.detail.getVisibility() != vis) h.detail.setVisibility(vis);
+        int col = Ui.color(c, detail.isEmpty() || !chat.detailWarn ? R.color.text3 : R.color.warn);
+        if (h.detail.getCurrentTextColor() != col) h.detail.setTextColor(col);
     }
 
     private Chat.Block streamingThinking() {

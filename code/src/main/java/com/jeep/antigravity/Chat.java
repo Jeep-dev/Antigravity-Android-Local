@@ -93,6 +93,7 @@ final class Chat {
     final List<Queued> queue = new ArrayList<>();
     long startedAt, lastEvent;
     String verb = VERBS[0], detail = "";
+    boolean detailWarn;
     String draft = "";
     final List<Attachment> attachments = new ArrayList<>();
 
@@ -308,8 +309,11 @@ final class Chat {
             String why = !d.isNull("error_status") ? (d.optString("error_status") + " " + error).trim()
                     : error.isEmpty() || "unknown".equals(error) ? "连接断开" : error;
             detail = "重试 " + d.optInt("attempt") + "/" + d.optInt("max_retries") + (why.isEmpty() ? "" : " · " + why);
+            detailWarn = true;
         } else if ("status".equals(sub)) {
-            if ("requesting".equals(d.optString("status"))) detail = "";
+            String st = d.optString("status");
+            if ("requesting".equals(st)) { detail = ""; detailWarn = false; }
+            else if ("net".equals(st)) { detail = d.optString("text", ""); detailWarn = d.optBoolean("warn", false); }
         } else if ("compact_boundary".equals(sub)) {
             Msg m = new Msg(Msg.DIVIDER);
             m.text = "上下文已压缩";
@@ -320,6 +324,7 @@ final class Chat {
     /** The reply as it is written, piece by piece (--include-partial-messages). */
     private void streamEvent(JSONObject d) {
         detail = "";
+        detailWarn = false;
         JSONObject e = d.optJSONObject("event");
         if (e == null) return;
         Msg m = reply(true);
@@ -411,6 +416,8 @@ final class Chat {
 
     /** A whole message of the model's: what the stream did not already bring, and each tool's final input. */
     private void assistant(JSONObject d) {
+        detail = "";
+        detailWarn = false;
         JSONObject msg = d.optJSONObject("message");
         if (msg == null) return;
         Msg m = reply(true);

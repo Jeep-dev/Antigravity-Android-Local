@@ -14,6 +14,7 @@ Standard library only.
 import argparse
 import codecs
 import hashlib
+import http.client
 import json
 import os
 import queue
@@ -25,6 +26,7 @@ import signal
 import socket
 import socketserver
 import sqlite3
+import ssl
 import struct
 import subprocess
 import sys
@@ -36,7 +38,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 20  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 21  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -81,6 +83,8 @@ ACCOUNT_FILE = os.path.join(STATE_DIR, 'account.json')  # who signed in from the
 ACCOUNTS_DIR = os.path.join(STATE_DIR, 'accounts')  # saved Google tokens for one-tap switching (mode 0700)
 ACCOUNTS_INDEX = os.path.join(ACCOUNTS_DIR, 'index.json')  # saved Google account emails in order (mode 0600)
 KEY_FILE = os.path.join(STATE_DIR, 'gemini-api-key')  # a Gemini API key given in the app (mode 0600)
+VPS_PROBE_FILE = os.path.join(STATE_DIR, 'vps_probe.json')  # optional read-only VPS status endpoint (mode 0600)
+SINGBOX_LOG = os.environ.get('AGY_SINGBOX_LOG') or '/data/adb/modules/netproxy/logs/sing-box.log'
 HISTORY_DIR = os.path.join(STATE_DIR, 'history')  # each session as the app shows it, kept for the next read
 IMAGES_DIR = os.path.join(STATE_DIR, 'images')  # pictures sent from the app (agy replays no pictures)
 VOICE_DIR = os.path.join(STATE_DIR, 'voice')  # isolated working folder for agy's dictation TUI
@@ -446,6 +450,12 @@ class NetProxy:
         self.upstream_https = ''
         self.upstream_http = ''
         self.upstream_no_proxy = ''
+        self.watched_tx = 0
+        self.last_watched_rx_at = 0.0
+
+    def watched_stats(self):
+        with self.lock:
+            return self.watched_tx, self.last_watched_rx_at
 
     def url(self):
         with self.lock:
@@ -752,6 +762,9 @@ class NetProxy:
             total_tx += n
             tx_bytes += n
             tx_send_dur += dt
+            if watched:
+                with self.lock:
+                    self.watched_tx += n
             if not tx_start:
                 tx_start = now
             tx_last = time.monotonic()
@@ -820,6 +833,9 @@ class NetProxy:
                         rx_bytes += n
                         rx_last = time.monotonic()
                         last_activity = rx_last
+                        if watched:
+                            with self.lock:
+                                self.last_watched_rx_at = rx_last
                 now = time.monotonic()
                 if tx_bytes > 0 and rx_bytes == 0 and tx_last > 0:
                     waited = now - tx_last
@@ -847,6 +863,125 @@ class NetProxy:
 
 
 net_proxy = NetProxy()
+
+
+_IFACE_RE = re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) INFO network: updated default interface ([^\s,]+)')
+
+
+def _iface_label(name):
+    n = (name or '').lower()
+    if n.startswith('wlan'):
+        return 'Wi-Fi'
+    if n.startswith('rmnet') or n.startswith('ccmni'):
+        return '5G/蜂窝'
+    return name or '未知'
+
+
+class LinkMonitor:
+    """Watches sing-box interface switches and optionally probes a private read-only VPS status
+    endpoint (configured in ~/.agyapp/vps_probe.json) so the app can distinguish local/network
+    stalls from waiting on Google's model."""
+
+    def __init__(self, probe_file=None, singbox_log=None, timeout=3.0):
+        self.probe_file = probe_file
+        self.singbox_log = singbox_log
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._conn = None
+        self._conn_key = None
+        self._ssl_ctx = None
+
+    def _probe_path(self):
+        return self.probe_file if self.probe_file is not None else VPS_PROBE_FILE
+
+    def _log_path(self):
+        return self.singbox_log if self.singbox_log is not None else SINGBOX_LOG
+
+    def _config(self):
+        cfg = read_json_cached(self._probe_path(), None)
+        if not isinstance(cfg, dict):
+            return None
+        host = str(cfg.get('host') or '').strip()
+        path = str(cfg.get('path') or '').strip()
+        token = str(cfg.get('token') or '').strip()
+        try:
+            port = int(cfg.get('port') or 443)
+        except (TypeError, ValueError):
+            return None
+        if not host or not path.startswith('/') or not token or not (1 <= port <= 65535):
+            return None
+        return host, port, path, token
+
+    def configured(self):
+        return self._config() is not None
+
+    def has_singbox_log(self):
+        return os.path.isfile(self._log_path())
+
+    def latest_iface(self):
+        """Returns (timestamp, iface_name) from the tail of sing-box.log, or None."""
+        path = self._log_path()
+        try:
+            with open(path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 65536))
+                tail = f.read().decode('utf-8', 'replace')
+        except OSError:
+            return None
+        matches = _IFACE_RE.findall(tail)
+        return matches[-1] if matches else None
+
+    def _close_conn_locked(self):
+        conn, self._conn, self._conn_key = self._conn, None, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def probe_vps(self):
+        """Returns (ok, rtt_ms, data_dict_or_None, err_short)."""
+        cfg = self._config()
+        if cfg is None:
+            return False, 0, None, 'unconfigured'
+        host, port, path, token = cfg
+        key = (host, port)
+        headers = {'Authorization': 'Bearer ' + token, 'Connection': 'keep-alive'}
+        with self._lock:
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            if self._conn_key != key:
+                self._close_conn_locked()
+            last_err = ''
+            for attempt in range(2):
+                conn = self._conn
+                t0 = time.monotonic()
+                try:
+                    if conn is None:
+                        conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self._ssl_ctx)
+                        self._conn = conn
+                        self._conn_key = key
+                    conn.request('GET', path, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read(4096)
+                    rtt_ms = int(round((time.monotonic() - t0) * 1000))
+                    if resp.status != 200:
+                        self._close_conn_locked()
+                        return False, rtt_ms, None, 'HTTP %d' % resp.status
+                    data = json.loads(raw.decode('utf-8', 'replace'))
+                    if not isinstance(data, dict) or not data.get('ok'):
+                        return False, rtt_ms, None, 'bad payload'
+                    return True, rtt_ms, data, ''
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    self._close_conn_locked()
+                    last_err = '超时' if isinstance(e, socket.timeout) or 'timed out' in str(e).lower() else type(e).__name__
+                    if attempt == 1:
+                        return False, int(round((time.monotonic() - t0) * 1000)), None, last_err
+            return False, 0, None, last_err or 'error'
+
+
+link_monitor = LinkMonitor()
 
 
 def agy_env():
@@ -1642,6 +1777,7 @@ class Chat:
         self.shown_tools = {}  # tool id -> (name, input) last told
         self.last_error = ''
         self.pending_error = None  # candidate error chunk deferred until turn end or next normal chunk
+        self.last_net_status = None
         self.replaying = False
         self.last_replay = 0.0
         self.replay_quiet_until = 0.0
@@ -1810,6 +1946,7 @@ class Chat:
                 or kind not in ('agent_message_chunk', 'agent_thought_chunk', 'tool_call'):
             return
         self.timing = None
+        self.last_net_status = None
         now = time.time()
         session, prompted = t.get('session', t['sent']), t.get('prompted', t['sent'])
         log('chat %s: reply began after %.1fs (agy running): session ready %.1fs, prompt sent %.1fs, model answered %.1fs'
@@ -2078,6 +2215,7 @@ class Chat:
         self.msg_id = 'agy-%s-%d' % ((self.session_id or self.key)[-6:], self.msg_n)
         self.index, self.open = -1, None
         self.shown_tools = {}
+        self.last_net_status = None
         self.cc({'type': 'system', 'subtype': 'init', 'model': self.agy_model or self.model or '', 'cwd': self.cwd,
                  'tools': [], 'slash_commands': ['name'] + (self.commands or known_commands), 'permissionMode': self.mode or 'default'})
         self.cc({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'id': self.msg_id}}})
@@ -2241,6 +2379,79 @@ class Chat:
             return
         agy.send_call(proc, slot, 'session/prompt', {'sessionId': sid, 'prompt': blocks})
         log('chat %s: message %s (%d image)' % ((self.key or self.session_id or '-')[:8], 'inserted' if message_uuid else 'sent', len(images)))
+        if message_uuid is None and turn is not None and (link_monitor.configured() or link_monitor.has_singbox_log()):
+            tx0, _ = net_proxy.watched_stats()
+            iface0 = link_monitor.latest_iface()
+            threading.Thread(target=self._watch_link, args=(turn, tx0, iface0), daemon=True).start()
+
+    def _emit_net_status(self, turn, text, warn=False):
+        with self.lock:
+            if self.deleted or not self.running or self.turn != turn or self.timing is None:
+                return False
+            sig = (text, bool(warn))
+            if self.last_net_status == sig:
+                return True
+            self.last_net_status = sig
+            self.cc({'type': 'system', 'subtype': 'status', 'status': 'net', 'text': text, 'warn': bool(warn)})
+            return True
+
+    def _turn_waiting(self, turn):
+        with self.lock:
+            return not self.deleted and self.running and self.turn == turn and self.timing is not None
+
+    def _wait_turn(self, turn, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if not self._turn_waiting(turn):
+                return False
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        return self._turn_waiting(turn)
+
+    def _watch_link(self, turn, tx0, iface0):
+        """While waiting for the model's first output, watches sing-box interface switches and
+        probes the optional VPS status endpoint to distinguish local/link stalls from Google."""
+        has_probe = link_monitor.configured()
+        vps0 = None
+        if has_probe:
+            ok, _, data, _ = link_monitor.probe_vps()
+            if ok:
+                vps0 = data
+        if not self._wait_turn(turn, 2.0):
+            return
+        flapped_text = None
+        while self._turn_waiting(turn):
+            iface_now = link_monitor.latest_iface()
+            if iface0 is not None and iface_now is not None and iface_now != iface0:
+                flapped_text = '切网断流（%s→%s），正在重连' % (_iface_label(iface0[1]), _iface_label(iface_now[1]))
+            if flapped_text:
+                if not self._emit_net_status(turn, flapped_text, warn=True):
+                    return
+                if not self._wait_turn(turn, 2.0):
+                    return
+                continue
+            if has_probe:
+                ok, rtt_ms, data, err = link_monitor.probe_vps()
+                if not self._turn_waiting(turn):
+                    return
+                if not ok:
+                    text, warn = '手机→VPS 卡顿/失联（%s）' % err, True
+                else:
+                    local_tx_delta = max(0, net_proxy.watched_stats()[0] - tx0)
+                    if vps0 is None:
+                        vps0 = data
+                        text, warn = 'VPS 在线（RTT %dms）· 等 Google 响应' % rtt_ms, False
+                    else:
+                        eth_rx_delta = max(0, int(data.get('eth_rx') or 0) - int(vps0.get('eth_rx') or 0))
+                        if local_tx_delta >= 1024 and eth_rx_delta >= local_tx_delta:
+                            text, warn = '已到 VPS（%s · RTT %dms）· 等 Google 响应' % (_fmt_bytes(local_tx_delta), rtt_ms), False
+                        elif local_tx_delta >= 1024 and rtt_ms >= 800:
+                            text, warn = '上传至 VPS 偏慢（%s/%s · RTT %dms）' % (_fmt_bytes(eth_rx_delta), _fmt_bytes(local_tx_delta), rtt_ms), True
+                        else:
+                            text, warn = 'VPS 在线（RTT %dms）· 等 Google 响应' % rtt_ms, False
+                if not self._emit_net_status(turn, text, warn=warn):
+                    return
+            if not self._wait_turn(turn, 2.0):
+                return
 
     def answered(self, slot):
         """agy answered a prompt: the turn ended, or the prompt was ended by a later one (a message
