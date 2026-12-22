@@ -38,7 +38,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 21  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 22  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -2463,7 +2463,7 @@ class Chat:
         while self._turn_waiting(turn):
             iface_now = link_monitor.latest_iface()
             if iface0 is not None and iface_now is not None and iface_now != iface0:
-                flapped_text = '切网 · %s→%s' % (_iface_label(iface0[1]), _iface_label(iface_now[1]))
+                flapped_text = '切网 %s→%s' % (_iface_label(iface0[1]), _iface_label(iface_now[1]))
             if flapped_text:
                 if not self._emit_net_status(turn, flapped_text, warn=True):
                     return
@@ -2482,17 +2482,17 @@ class Chat:
                     local_tx_delta = max(0, net_proxy.watched_stats()[0] - tx0)
                     if vps0 is None:
                         vps0 = data
-                        text, warn = '在线 · %dms' % rtt_ms, False
+                        text, warn = '在线 %dms' % rtt_ms, False
                     else:
                         eth_rx_delta = max(0, int(data.get('eth_rx') or 0) - int(vps0.get('eth_rx') or 0))
                         if local_tx_delta >= 1024 and eth_rx_delta >= local_tx_delta:
                             arrived = True
                             interval = 1.5
-                            text, warn = '已到 VPS · %dms' % rtt_ms, False
+                            text, warn = '已到 VPS %dms' % rtt_ms, False
                         elif local_tx_delta >= 1024 and rtt_ms >= 800:
-                            text, warn = '上传偏慢 · %s/%s' % (_fmt_bytes(eth_rx_delta), _fmt_bytes(local_tx_delta)), True
+                            text, warn = '上传偏慢 %s/%s' % (_fmt_bytes(eth_rx_delta), _fmt_bytes(local_tx_delta)), True
                         else:
-                            text, warn = '在线 · %dms' % rtt_ms, False
+                            text, warn = '在线 %dms' % rtt_ms, False
                 if not self._emit_net_status(turn, text, warn=warn):
                     return
             if not self._wait_turn(turn, interval):

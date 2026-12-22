@@ -1173,10 +1173,13 @@ final class ThreadAdapter extends RecyclerView.Adapter<ThreadAdapter.Holder> {
         h.elapsed = Ui.text(c, "", 12.5f, R.color.text3);
         h.elapsed.setFontFeatureSettings("tnum");
         row.addView(h.elapsed);
+        h.detail = Ui.text(c, "", 12f, R.color.text3);
+        h.detail.setFontFeatureSettings("tnum");
+        h.detail.setSingleLine(true);
+        h.detail.setEllipsize(TextUtils.TruncateAt.END);
+        h.detail.setPadding(Ui.dp(c, 6), 0, 0, 0);
+        row.addView(h.detail);
         h.box.addView(row, Ui.wrap());
-        h.detail = Ui.text(c, "", 12.5f, R.color.text3);
-        h.detail.setPadding(Ui.dp(c, 30), Ui.dp(c, 4), 0, 0);
-        h.box.addView(h.detail);
         h.box.setOnClickListener(v -> {
             if (!Themes.showThinking(c)) return;
             Chat.Block b = streamingThinking();
@@ -1206,8 +1209,9 @@ final class ThreadAdapter extends RecyclerView.Adapter<ThreadAdapter.Holder> {
         String el = secs > 0 ? secs + "s" : "";
         if (!el.contentEquals(h.elapsed.getText())) h.elapsed.setText(el);
         String detail = chat.detail; // retries / live VPS link status
-        if (!detail.contentEquals(h.detail.getText())) h.detail.setText(detail);
-        int vis = detail.isEmpty() ? View.GONE : View.VISIBLE;
+        String shown = detail.isEmpty() ? "" : (el.isEmpty() ? detail : "· " + detail);
+        if (!shown.contentEquals(h.detail.getText())) h.detail.setText(shown);
+        int vis = shown.isEmpty() ? View.GONE : View.VISIBLE;
         if (h.detail.getVisibility() != vis) h.detail.setVisibility(vis);
         int col = Ui.color(c, detail.isEmpty() || !chat.detailWarn ? R.color.text3 : R.color.warn);
         if (h.detail.getCurrentTextColor() != col) h.detail.setTextColor(col);
