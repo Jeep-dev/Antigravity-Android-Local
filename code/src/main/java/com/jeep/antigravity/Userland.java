@@ -1092,11 +1092,12 @@ final class Userland {
             sb.append("if grep -a -q bridge.py /proc/").append(pid).append("/cmdline 2>/dev/null; then PIDS=\"").append(pid).append("\"; fi\n");
         }
         sb.append("if [ -z \"$PIDS\" ]; then\n");
-        sb.append("  for d in /proc/[0-9]*; do\n");
+        sb.append("  for f in $(grep -alF '/opt/agyapp/bridge.py' /proc/[0-9]*/cmdline 2>/dev/null || true); do\n");
+        sb.append("    d=${f%/cmdline}\n");
         sb.append("    p=${d#/proc/}\n");
         sb.append("    [ \"$p\" = \"$$\" ] && continue\n");
-        sb.append("    [ -r \"$d/cmdline\" ] || continue\n");
-        sb.append("    args=$(tr '\\0' '\\n' < \"$d/cmdline\" 2>/dev/null || true)\n");
+        sb.append("    [ -r \"$f\" ] || continue\n");
+        sb.append("    args=$({ tr '\\0' '\\n' < \"$f\"; } 2>/dev/null || true)\n");
         sb.append("    printf '%s\\n' \"$args\" | grep -Fxq '/opt/agyapp/bridge.py' || continue\n");
         sb.append("    match=0\n");
         sb.append("    if printf '%s\\n' \"$args\" | grep -Fxq -- \"$CHROOT_EXEC\"; then match=1; fi\n");
@@ -1105,7 +1106,7 @@ final class Userland {
         sb.append("      if [ \"$r\" = \"$ROOTFS\" ] || [ \"$r\" = \"$ROOTFS_CANON\" ]; then match=1; fi\n");
         sb.append("    fi\n");
         sb.append("    if [ \"$match\" = 0 ] && [ -r \"$d/environ\" ]; then\n");
-        sb.append("      if tr '\\0' '\\n' < \"$d/environ\" 2>/dev/null | grep -Fxq \"AGY_APP_UID=$APP_UID\"; then match=1; fi\n");
+        sb.append("      if { tr '\\0' '\\n' < \"$d/environ\"; } 2>/dev/null | grep -Fxq \"AGY_APP_UID=$APP_UID\"; then match=1; fi\n");
         sb.append("    fi\n");
         sb.append("    if [ \"$match\" = 1 ]; then PIDS=\"$PIDS $p\"; fi\n");
         sb.append("  done\n");

@@ -113,6 +113,28 @@ class OwnerExitTest(unittest.TestCase):
         self.assertFalse(os.path.exists(sock))
         self.assertFalse(os.path.exists(self.b.PID_FILE))
 
+    def test_shutdown_flag_and_owner_check(self):
+        self.b._owner_pid = 222
+        self.b._owner_pkg = 'com.jeep.antigravity.local'
+        self.b._shutting_down = False
+        called = []
+
+        def fake_hook(reason, expected_owner_pid=None):
+            with self.b._owner_lock:
+                if expected_owner_pid is not None and self.b._owner_pid != expected_owner_pid:
+                    return False
+                self.b._shutting_down = True
+            called.append((reason, expected_owner_pid))
+            return True
+
+        self.b._shutdown_hook = fake_hook
+        self.assertFalse(self.b._request_shutdown('stale owner', expected_owner_pid=111))
+        self.assertFalse(self.b._shutting_down)
+        self.assertEqual(called, [])
+        self.assertTrue(self.b._request_shutdown('active owner', expected_owner_pid=222))
+        self.assertTrue(self.b._shutting_down)
+        self.assertEqual(called, [('active owner', 222)])
+
 
 if __name__ == '__main__':
     unittest.main()

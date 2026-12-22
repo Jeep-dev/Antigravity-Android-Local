@@ -36,7 +36,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 18  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 19  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -4483,6 +4483,8 @@ class Handler(BaseHTTPRequestHandler):
             route = self.GET.get(url.path)
             if route is None:
                 return self.reply(404, {'error': 'not found'})
+            if _shutting_down and url.path != '/health':
+                return self.reply(503, {'ok': False, 'stopping': True, 'error': 'bridge shutting down'})
             route(self, q)
         except ValueError as e:
             self.reply(400, {'error': str(e)})
@@ -4496,6 +4498,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_post(self):
         try:
             path = urlparse(self.path).path
+            if _shutting_down:
+                return self.reply(503, {'ok': False, 'stopping': True, 'error': 'bridge shutting down'})
             if path == '/upload':
                 return self.upload()
             if path == '/voice/audio':
@@ -4525,6 +4529,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---- GET ----
 
     def get_health(self, q):
+        if _shutting_down or _wake_closing:
+            return self.reply(503, {'ok': False, 'stopping': True, 'version': VERSION, 'started': STARTED})
         self.reply(200, {'ok': True, 'version': VERSION, 'started': STARTED, 'home': HOME, 'defaultCwd': DEFAULT_CWD,
                          'agy': agy_path() if os.path.exists(agy_path()) else None})
 
@@ -4882,6 +4888,7 @@ def running_bridge():
 _owner_lock = threading.Lock()
 _owner_pid = None
 _owner_pkg = None
+_shutting_down = False
 _shutdown_hook = None
 
 
@@ -4919,6 +4926,8 @@ def _track_app_peer(sock):
     if not pkg:
         return
     with _owner_lock:
+        if _shutting_down:
+            return
         if _owner_pid != peer_pid or _owner_pkg != pkg:
             _owner_pid = peer_pid
             _owner_pkg = pkg
@@ -4972,10 +4981,11 @@ def _run_host_dumpsys(args, timeout=4):
         return ''
 
 
-def _request_shutdown(reason):
+def _request_shutdown(reason, expected_owner_pid=None):
     hook = _shutdown_hook
     if hook is not None:
-        hook(reason)
+        return bool(hook(reason, expected_owner_pid))
+    return False
 
 
 def _owner_watcher():
@@ -5014,8 +5024,10 @@ def _owner_watcher():
             if _owner_pid != pid:
                 continue
         if verdict == 'stop':
+            if not _request_shutdown('app closed: ' + detail, expected_owner_pid=pid):
+                log('app pid %d (%s) replaced before shutdown; keeping bridge alive' % (pid, pkg))
+                continue
             log('app pid %d (%s) closed by user (%s); shutting down bridge' % (pid, pkg, detail))
-            _request_shutdown('app closed: ' + detail)
             return
         if verdict == 'unknown':
             has_task = _app_has_recent_task(_run_host_dumpsys(['activity', 'recents']), pkg)
@@ -5023,8 +5035,10 @@ def _owner_watcher():
                 if _owner_pid != pid:
                     continue
             if has_task is False:
+                if not _request_shutdown('app gone and no recent task', expected_owner_pid=pid):
+                    log('app pid %d (%s) replaced before shutdown; keeping bridge alive' % (pid, pkg))
+                    continue
                 log('app pid %d (%s) gone with no recent task; shutting down bridge' % (pid, pkg))
-                _request_shutdown('app gone and no recent task')
                 return
             log('app pid %d (%s) gone (exit-info unknown); keeping bridge alive' % (pid, pkg))
         else:
@@ -5197,11 +5211,19 @@ def main():
 
     threading.Thread(target=_shutdown_worker, daemon=True).start()
 
-    def trigger_shutdown(reason=None, signum=0):
+    def trigger_shutdown(reason=None, signum=0, expected_owner_pid=None):
+        global _shutting_down
+        if expected_owner_pid is not None:
+            with _owner_lock:
+                if _owner_pid != expected_owner_pid:
+                    return False
+                _shutting_down = True
+        else:
+            _shutting_down = True
         if shutdown_started[0]:
             if signum:
                 os._exit(0)
-            return
+            return True
         shutdown_started[0] = True
         if reason:
             shutdown_reason[0] = reason
@@ -5210,10 +5232,12 @@ def main():
         except OSError:
             _cleanup_own_state_files(args.socket)
             os._exit(0)
+        return True
 
     def shutdown(signum, _frame):
         trigger_shutdown(signum=signum)
-    _shutdown_hook = lambda reason: trigger_shutdown(reason=reason, signum=0)
+    _shutdown_hook = lambda reason, expected_owner_pid=None: trigger_shutdown(
+        reason=reason, signum=0, expected_owner_pid=expected_owner_pid)
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)

@@ -412,7 +412,8 @@ final class Bridge {
     }
 
     private double healthStarted(Object[] health) {
-        if ((int) health[0] != 200) return 0;
+        int st = (int) health[0];
+        if (st != 200 && st != 503) return 0;
         try {
             double s = new JSONObject((String) health[1]).optDouble("started", 0);
             if (s > 0) lastStarted = s;
@@ -427,7 +428,12 @@ final class Bridge {
     }
 
     private boolean isCurrent(Object[] health, double notStarted) {
-        if ((int) health[0] != 200) return false;
+        int st = (int) health[0];
+        if (st == 503) {
+            healthStarted(health);
+            return false;
+        }
+        if (st != 200) return false;
         try {
             JSONObject h = new JSONObject((String) health[1]);
             double s = h.optDouble("started", 0);
@@ -457,6 +463,7 @@ final class Bridge {
             if (isCurrent(health)) return null;
             status = (int) health[0];
             if (status == 200) return "another version was running";
+            if (status == 503) return "the running bridge is shutting down";
             // No socket, or no bridge process: no bridge. A socket that refused while its bridge runs
             // may be one too busy to take it: it gets the tries, as starting one would replace it.
             if (status == REFUSED && !new java.io.File(socket).exists()) return "no bridge was running";
