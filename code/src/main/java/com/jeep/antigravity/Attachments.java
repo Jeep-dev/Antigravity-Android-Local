@@ -73,10 +73,11 @@ final class Attachments extends Part {
         try {
             String type = app.getContentResolver().getType(uri);
             if (type != null && type.matches("image/(png|jpe?g|gif|webp|bmp|heic|heif|avif)")) {
-                // agy scales a picture for the model itself and keeps the original, whose path,
-                // size and scale it gives the model: one it reads goes as it is, up to 10 MB (held in
-                // memory as it is sent). BMP, HEIC, HEIF and AVIF, which the API does not take, and a
-                // larger one go as JPEG of up to 4096 px.
+                // agy scales a picture down to at most 2000 px / 4784 visual tokens anyway, so
+                // keep animated GIFs and small already-compact images untouched, and re-encode
+                // larger static images (and BMP/HEIC/HEIF/AVIF) as JPEG at model size to avoid
+                // multi-MB IPC payloads, disk bloat, and slow uploads.
+                boolean isGif = type.equals("image/gif");
                 byte[] raw = type.matches("image/(bmp|heic|heif|avif)") ? null : readUpTo(uri, 10 << 20);
                 BitmapFactory.Options o = new BitmapFactory.Options();
                 o.inJustDecodeBounds = true;
@@ -87,9 +88,9 @@ final class Attachments extends Part {
                 }
                 int origW = o.outWidth, origH = o.outHeight;
                 int longer = Math.max(origW, origH), sample = 1;
-                // Decoded only as large as needed: for the thread's copy (2000 px), or for the JPEG sent (4096 px).
-                if (raw != null) while (longer / (sample * 2) >= 2000) sample *= 2;
-                else while (longer / sample > 4096) sample *= 2;
+                boolean keepRaw = raw != null && (isGif || (raw.length <= 400 * 1024 && origW > 0 && origH > 0 && longer <= 2000));
+                // Decoded only as large as needed (at least ~2000 px on the longer side for sharp JPEG output).
+                while (longer / (sample * 2) >= 2000) sample *= 2;
                 o.inJustDecodeBounds = false;
                 o.inSampleSize = sample;
                 Bitmap bmp;
@@ -106,16 +107,19 @@ final class Attachments extends Part {
                 Bitmap thumb = null;
                 try {
                     bmp = applyExif(bmp, orientation);
-                    byte[] sent = raw != null ? raw : jpeg(bmp, 4096, 95);
+                    int w = origW > 0 ? origW : bmp.getWidth(), h = origH > 0 ? origH : bmp.getHeight();
+                    int targetLonger = modelLonger(w, h);
+                    byte[] sent = keepRaw ? raw : jpeg(bmp, targetLonger, 88);
+                    String sentType = keepRaw ? (type.equals("image/jpg") ? "image/jpeg" : type) : "image/jpeg";
+                    String sentB64 = Base64.encodeToString(sent, Base64.NO_WRAP);
                     int maxThumb = dp(64);
                     int bw = Math.max(1, bmp.getWidth()), bh = Math.max(1, bmp.getHeight());
                     float scale = Math.min(1f, (float) maxThumb / Math.max(bw, bh));
                     thumb = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(bw * scale)), Math.max(1, Math.round(bh * scale)), true);
-                    Chat.Attachment a = new Chat.Attachment(true, name, raw == null || type.equals("image/jpg") ? "image/jpeg" : type,
-                            Base64.encodeToString(sent, Base64.NO_WRAP), null, sent.length, thumb);
-                    // The thread keeps a copy to show, of the size the model sees, not the picture sent.
-                    int w = raw != null && origW > 0 ? origW : bmp.getWidth(), h = raw != null && origH > 0 ? origH : bmp.getHeight();
-                    a.shown = "data:image/jpeg;base64," + Base64.encodeToString(jpeg(bmp, modelLonger(w, h), 92), Base64.NO_WRAP);
+                    Chat.Attachment a = new Chat.Attachment(true, name, sentType, sentB64, null, sent.length, thumb);
+                    // Reuse the compressed JPEG directly for the thread copy; only GIF/small raw PNGs get a separate preview JPEG.
+                    a.shown = !keepRaw ? "data:image/jpeg;base64," + sentB64
+                            : "data:image/jpeg;base64," + Base64.encodeToString(jpeg(bmp, targetLonger, 88), Base64.NO_WRAP);
                     return a;
                 } finally {
                     if (thumb != bmp) bmp.recycle(); // the same bitmap when it is already thumbnail size

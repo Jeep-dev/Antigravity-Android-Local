@@ -36,7 +36,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 19  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 20  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -764,21 +764,31 @@ class NetProxy:
         u_open = True
         close_reason = 'eof'
         close_err = False
+        poller = select.poll()
+        c_fd = client.fileno()
+        u_fd = upstream.fileno()
+        c_reg = False
+        u_reg = False
+        if c_fd >= 0:
+            poller.register(c_fd, select.POLLIN)
+            c_reg = True
+        if u_fd >= 0:
+            poller.register(u_fd, select.POLLIN)
+            u_reg = True
         try:
             if initial_tx:
                 send_to_upstream(initial_tx)
             while c_open or u_open:
-                poller = select.poll()
-                c_fd = client.fileno() if c_open else -1
-                u_fd = upstream.fileno() if u_open else -1
-                if c_fd >= 0:
-                    poller.register(c_fd, select.POLLIN)
-                if u_fd >= 0:
-                    poller.register(u_fd, select.POLLIN)
-                if c_fd < 0 and u_fd < 0:
+                if c_reg and not c_open:
+                    poller.unregister(c_fd)
+                    c_reg = False
+                if u_reg and not u_open:
+                    poller.unregister(u_fd)
+                    u_reg = False
+                if not c_reg and not u_reg:
                     break
                 ready_fds = {fd for fd, _ev in poller.poll(int(tick * 1000))}
-                if c_fd >= 0 and c_fd in ready_fds:
+                if c_open and c_fd in ready_fds:
                     data = client.recv(65536)
                     if not data:
                         c_open = False
@@ -788,7 +798,7 @@ class NetProxy:
                             pass
                     else:
                         send_to_upstream(data)
-                if u_fd >= 0 and u_fd in ready_fds:
+                if u_open and u_fd in ready_fds:
                     data = upstream.recv(65536)
                     if not data:
                         u_open = False
@@ -5185,7 +5195,6 @@ def main():
             log('stop pid %d: %s' % (os.getpid(), why))
             login.cancel()
             voice_dictator.stop('bridge shutdown', sync=True)
-            net_proxy.stop()
             proc = agy.proc
             if proc is not None:
                 try:
@@ -5206,6 +5215,7 @@ def main():
                         except (OSError, subprocess.TimeoutExpired):
                             pass
         finally:
+            net_proxy.stop()
             _cleanup_own_state_files(args.socket)
             os._exit(0)
 
