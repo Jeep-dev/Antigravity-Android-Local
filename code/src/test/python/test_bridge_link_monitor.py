@@ -56,7 +56,8 @@ class LinkMonitorTest(unittest.TestCase):
         chat = self.b.Chat('k1', 's1')
         chat.running = True
         chat.turn = 1
-        chat.timing = {'sent': time.time()}
+        chat.link_seq = 1
+        chat.link_waiting = True
         emitted = []
         chat.cc = lambda msg: emitted.append(msg)
         iface0 = self.b.link_monitor.latest_iface()
@@ -67,11 +68,11 @@ class LinkMonitorTest(unittest.TestCase):
             with open(self.sb_log, 'a', encoding='utf-8') as f:
                 f.write('+0000 2026-12-22 15:20:16 INFO network: updated default interface rmnet_data1, index 17, vpn disabled\n')
             time.sleep(0.7)
-            chat.timing = None
+            chat.link_waiting = False
 
         t = threading.Thread(target=flap, daemon=True)
         t.start()
-        chat._watch_link(1, 0, iface0)
+        chat._watch_link(1, 1, 0, iface0)
         t.join(2)
         self.assertTrue(any(m.get('status') == 'net' and '切网' in m.get('text', '') and m.get('warn') for m in emitted), emitted)
 
@@ -81,7 +82,8 @@ class LinkMonitorTest(unittest.TestCase):
         chat = self.b.Chat('k2', 's2')
         chat.running = True
         chat.turn = 1
-        chat.timing = {'sent': time.time()}
+        chat.link_seq = 1
+        chat.link_waiting = True
         emitted = []
         t_start = time.monotonic()
         chat.cc = lambda msg: emitted.append((time.monotonic() - t_start, msg))
@@ -97,11 +99,11 @@ class LinkMonitorTest(unittest.TestCase):
 
         def stopper():
             time.sleep(2.3)
-            chat.timing = None
+            chat.link_waiting = False
 
         t = threading.Thread(target=stopper, daemon=True)
         t.start()
-        chat._watch_link(1, 100000, ('2026-12-22 15:20:15', 'wlan0'))
+        chat._watch_link(1, 1, 100000, ('2026-12-22 15:20:15', 'wlan0'))
         t.join(2)
         arrived = [(dt, m.get('text', '')) for dt, m in emitted if m.get('status') == 'net' and '已到 VPS' in m.get('text', '')]
         self.assertTrue(arrived and arrived[0][0] < 1.5 and '150ms' in arrived[0][1], emitted)

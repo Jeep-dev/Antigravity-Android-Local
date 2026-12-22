@@ -1816,6 +1816,8 @@ class Chat:
         self.last_error = ''
         self.pending_error = None  # candidate error chunk deferred until turn end or next normal chunk
         self.last_net_status = None
+        self.link_seq = 0
+        self.link_waiting = False
         self.replaying = False
         self.last_replay = 0.0
         self.replay_quiet_until = 0.0
@@ -1979,6 +1981,11 @@ class Chat:
     def first_output(self, kind):
         """Logs how long the reply took to begin, in its parts: the message to a session made or loaded
         (agy's first one is slow), to the prompt sent, and the model's first output (thinking, text, a tool)."""
+        if not self.replaying and self.running and (self.autonomous or self.prompts) \
+                and kind in ('agent_message_chunk', 'agent_thought_chunk', 'tool_call'):
+            if self.link_waiting:
+                self.link_waiting = False
+                self.last_net_status = None
         t = self.timing
         if t is None or self.replaying or not self.running or not (self.autonomous or self.prompts) \
                 or kind not in ('agent_message_chunk', 'agent_thought_chunk', 'tool_call'):
@@ -2042,6 +2049,7 @@ class Chat:
                     {'type': 'image', 'source': {'type': 'base64', 'media_type': mime, 'data': data}} for mime, data in images]
                 self.cc({'type': 'user', 'message': {'role': 'user', 'content': [{
                     'type': 'tool_result', 'tool_use_id': tool['id'], 'is_error': u.get('status') == 'failed', 'content': content}]}})
+                self._start_link_watch(self.turn)
         elif kind == 'plan':
             reply = self.transcript.messages[-1] if self.transcript and self.transcript.messages else {}
             plan = next((b for b in reply.get('blocks') or [] if b.get('name') == 'TodoWrite'), None)
@@ -2417,14 +2425,26 @@ class Chat:
             return
         agy.send_call(proc, slot, 'session/prompt', {'sessionId': sid, 'prompt': blocks})
         log('chat %s: message %s (%d image)' % ((self.key or self.session_id or '-')[:8], 'inserted' if message_uuid else 'sent', len(images)))
-        if message_uuid is None and turn is not None and (link_monitor.configured() or link_monitor.has_singbox_log()):
-            tx0, _ = net_proxy.watched_stats()
-            iface0 = link_monitor.latest_iface()
-            threading.Thread(target=self._watch_link, args=(turn, tx0, iface0), daemon=True).start()
+        if message_uuid is None and turn is not None:
+            self._start_link_watch(turn)
 
-    def _emit_net_status(self, turn, text, warn=False):
+    def _start_link_watch(self, turn):
+        if not (link_monitor.configured() or link_monitor.has_singbox_log()):
+            return
         with self.lock:
-            if self.deleted or not self.running or self.turn != turn or self.timing is None:
+            if self.deleted or not self.running or self.turn != turn:
+                return
+            self.link_seq += 1
+            seq = self.link_seq
+            self.link_waiting = True
+            self.last_net_status = None
+        tx0, _ = net_proxy.watched_stats()
+        iface0 = link_monitor.latest_iface()
+        threading.Thread(target=self._watch_link, args=(turn, seq, tx0, iface0), daemon=True).start()
+
+    def _emit_net_status(self, turn, seq, text, warn=False):
+        with self.lock:
+            if not self._round_waiting_locked(turn, seq):
                 return False
             sig = (text, bool(warn))
             if self.last_net_status == sig:
@@ -2434,46 +2454,49 @@ class Chat:
             log('chat %s: net status: %s' % ((self.key or self.session_id or '-')[:8], text))
             return True
 
-    def _turn_waiting(self, turn):
-        with self.lock:
-            return not self.deleted and self.running and self.turn == turn and self.timing is not None
+    def _round_waiting_locked(self, turn, seq):
+        return (not self.deleted and self.running and self.turn == turn
+                and self.link_waiting and self.link_seq == seq)
 
-    def _wait_turn(self, turn, seconds):
+    def _turn_waiting(self, turn, seq):
+        with self.lock:
+            return self._round_waiting_locked(turn, seq)
+
+    def _wait_turn(self, turn, seq, seconds):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if not self._turn_waiting(turn):
+            if not self._turn_waiting(turn, seq):
                 return False
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-        return self._turn_waiting(turn)
+        return self._turn_waiting(turn, seq)
 
-    def _watch_link(self, turn, tx0, iface0):
-        """While waiting for the model's first output, watches sing-box interface switches and
-        probes the optional VPS status endpoint to distinguish local/link stalls from Google.
-        Polls quickly until arrival is confirmed, then backs off to keep overhead negligible."""
+    def _watch_link(self, turn, seq, tx0, iface0):
+        """While waiting for the model's output in each round (initial prompt and after each tool
+        result), watches sing-box interface switches and probes the optional VPS status endpoint."""
         has_probe = link_monitor.configured()
         vps0 = None
         if has_probe:
             ok, _, data, _ = link_monitor.probe_vps()
             if ok:
                 vps0 = data
-        if not self._wait_turn(turn, 0.3):
+        if not self._wait_turn(turn, seq, 0.3):
             return
         flapped_text = None
         arrived = False
-        while self._turn_waiting(turn):
+        while self._turn_waiting(turn, seq):
             iface_now = link_monitor.latest_iface()
             if iface0 is not None and iface_now is not None and iface_now != iface0:
                 flapped_text = '切网 %s→%s' % (_iface_label(iface0[1]), _iface_label(iface_now[1]))
             if flapped_text:
-                if not self._emit_net_status(turn, flapped_text, warn=True):
+                if not self._emit_net_status(turn, seq, flapped_text, warn=True):
                     return
-                if not self._wait_turn(turn, 1.5):
+                if not self._wait_turn(turn, seq, 1.5):
                     return
                 continue
             interval = 1.5 if arrived else 0.4
             if has_probe:
                 ok, rtt_ms, data, err = link_monitor.probe_vps()
-                if not self._turn_waiting(turn):
+                if not self._turn_waiting(turn, seq):
                     return
                 if not ok:
                     text, warn = ('VPS 超时' if err == '超时' else 'VPS 失联'), True
@@ -2493,9 +2516,9 @@ class Chat:
                             text, warn = '上传偏慢 %s/%s' % (_fmt_bytes(eth_rx_delta), _fmt_bytes(local_tx_delta)), True
                         else:
                             text, warn = '在线 %dms' % rtt_ms, False
-                if not self._emit_net_status(turn, text, warn=warn):
+                if not self._emit_net_status(turn, seq, text, warn=warn):
                     return
-            if not self._wait_turn(turn, interval):
+            if not self._wait_turn(turn, seq, interval):
                 return
 
     def answered(self, slot):
