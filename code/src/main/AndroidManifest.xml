@@ -13,10 +13,14 @@
     <!-- Settings: ask to be left out of battery optimization. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- The phone's speech recognizer, seen on Android 11 and later. -->
+    <!-- The phone's speech recognizer (Android 11+), and the standalone Terminal app. -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <package android:name="com.jeep.agyterminal" />
+        <intent>
+            <action android:name="com.jeep.agyterminal.action.OPEN_TERMINAL" />
         </intent>
     </queries>
 
@@ -39,26 +43,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity
-            android:name=".TerminalActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
-            android:documentLaunchMode="intoExisting"
-            android:exported="true"
-            android:icon="@mipmap/ic_terminal_launcher"
-            android:label="@string/terminal_name"
-            android:maxRecents="16"
-            android:taskAffinity="${applicationId}.terminal"
-            android:windowSoftInputMode="adjustResize|stateAlwaysHidden">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-        <!-- Swiping the app away from the recent apps stops it whole: the system stops the service
-             with its task, so it is not started again after the process is killed. -->
+        <!-- Kept alive by foreground priority while backgrounded; onTaskRemoved() shuts the bridge
+             down when the user swipes the main/last task card away (and bridge.py also watches
+             ApplicationExitInfo for ROMs such as HyperOS that force-stop directly on swipe). -->
         <service
             android:name=".BridgeService"
             android:exported="false"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
     </application>
 </manifest>

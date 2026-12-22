@@ -521,10 +521,33 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
         if (Themes.mode(this) == 0) restyle();
     }
 
+    private static final String TERMINAL_PKG = "com.jeep.agyterminal";
+    private static final String ACTION_OPEN_TERMINAL = "com.jeep.agyterminal.action.OPEN_TERMINAL";
+    private static final String EXTRA_USERLAND_BASE = "extra_userland_base";
+    private static final String EXTRA_OWNER_UID = "extra_owner_uid";
+
     void openTerminal() {
         if (!userland.ready()) { toast("运行环境还没准备好"); return; }
-        TerminalActivity.open(this);
-        overridePendingTransition(R.anim.page_in, R.anim.page_under_out);
+        Intent intent = new Intent(ACTION_OPEN_TERMINAL)
+                .putExtra(EXTRA_USERLAND_BASE, userland.base.getPath())
+                .putExtra(EXTRA_OWNER_UID, android.os.Process.myUid())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(new Intent(intent).setPackage(TERMINAL_PKG));
+            overridePendingTransition(R.anim.page_in, R.anim.page_under_out);
+            return;
+        } catch (android.content.ActivityNotFoundException ignored) {
+            // Try implicit resolution in case package id differs.
+        } catch (RuntimeException e) {
+            toast("打开独立终端失败：" + e.getMessage());
+            return;
+        }
+        try {
+            startActivity(intent);
+            overridePendingTransition(R.anim.page_in, R.anim.page_under_out);
+        } catch (RuntimeException e) {
+            toast("请先安装独立终端（" + TERMINAL_PKG + "）");
+        }
     }
 
     void copy(String text) {

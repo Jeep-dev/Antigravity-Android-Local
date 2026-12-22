@@ -1,11 +1,13 @@
 package com.jeep.antigravity;
 
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -40,6 +42,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class BridgeService extends Service {
     static final String START = "start";
+    static final String ATTACH = "attach";
     static final String EXTRA_REASON = "reason";
     private static final String CHANNEL = "bridge";
     private static final long WAKE_START_TIMEOUT_MS = 35_000;
@@ -53,7 +56,12 @@ public final class BridgeService extends Service {
     private final Object procLock = new Object();
     /** The bridge's process: set and cleared under procLock, read by the watcher and onDestroy. */
     private volatile Process proc;
+    /** When attached to an already-running root bridge without replacing it: its PID (0 otherwise). */
+    private volatile int attachedPid;
     private volatile boolean destroyed;
+    /** True only when the user swiped the app away (never on system recreation/reclaim). */
+    private volatile boolean closingByUser;
+    private volatile boolean bridgeStoppedByUser;
     /** Restarts after the bridge died on its own, in the last minute: a crash loop stops at three. */
     private final long[] deaths = new long[3];
     private int deathCount;
@@ -72,6 +80,12 @@ public final class BridgeService extends Service {
     /** Asks the service to (re)start the bridge. */
     static void start(Context context, String reason) {
         Intent i = new Intent(context, BridgeService.class).setAction(START).putExtra(EXTRA_REASON, reason);
+        context.startForegroundService(i);
+    }
+
+    /** Ensures the foreground service is running and tracking an already-live bridge without restarting it. */
+    static void attach(Context context, String reason) {
+        Intent i = new Intent(context, BridgeService.class).setAction(ATTACH).putExtra(EXTRA_REASON, reason);
         context.startForegroundService(i);
     }
 
@@ -95,34 +109,123 @@ public final class BridgeService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (closingByUser || destroyed) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        String action = intent == null ? ATTACH : intent.getAction();
         String reason = intent == null ? "service restarted by the system" : intent.getStringExtra(EXTRA_REASON);
-        worker.execute(() -> run(reason == null ? "" : reason));
+        String why = reason == null ? "" : reason;
+        try {
+            if (ATTACH.equals(action)) {
+                worker.execute(() -> attachRunning(why));
+            } else {
+                worker.execute(() -> run(why));
+            }
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
-    @Override public void onDestroy() {
-        unregisterReceiver(zone);
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        ComponentName removedComp = rootIntent != null ? rootIntent.getComponent() : null;
+        boolean removedMain = removedComp == null
+                || MainActivity.class.getName().equals(removedComp.getClassName());
+        boolean hasOtherTask = false;
+        if (!removedMain) {
+            try {
+                ActivityManager am = getSystemService(ActivityManager.class);
+                if (am != null) {
+                    for (ActivityManager.AppTask task : am.getAppTasks()) {
+                        ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                        if (info == null || info.baseIntent == null || info.baseIntent.getComponent() == null) continue;
+                        if (MainActivity.class.getName().equals(info.baseIntent.getComponent().getClassName())) {
+                            hasOtherTask = true;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // fall through and close
+            }
+        }
+        if (hasOtherTask) return;
+        shutdownForUserSwipe("task removed");
+    }
+
+    private void shutdownForUserSwipe(String reason) {
         Process p;
         synchronized (procLock) {
+            if (closingByUser) return;
+            closingByUser = true;
             destroyed = true;
             p = proc;
-            proc = null; // its watcher must not start another on the stopped worker
+            proc = null;
+            attachedPid = 0;
         }
+        log("closing bridge (" + reason + ")");
         closeWakeSocket();
         worker.shutdownNow();
-        setWake(false, "service destroyed");
+        setWake(false, reason);
         Userland u = userland;
         Thread stopper = new Thread(() -> {
-            int pid = u.stopBridge(false);
+            int pid = u.stopBridge(true);
             if (p != null) {
                 if (pid > 0) p.destroy();
                 else p.destroyForcibly();
             }
-        }, "bridge-destroy");
-        stopper.setDaemon(true);
+            bridgeStoppedByUser = true;
+        }, "bridge-swipe-stop");
         stopper.start();
+        try {
+            // Wait long enough for su to send SIGTERM and bridge.py to stop agy before killing ourselves.
+            stopper.join(5000);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        stopForeground(true);
+        stopSelf();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    @Override public void onDestroy() {
+        try {
+            unregisterReceiver(zone);
+        } catch (IllegalArgumentException ignored) {
+            // already unregistered
+        }
+        Process p;
+        boolean shouldStopBridge;
+        synchronized (procLock) {
+            destroyed = true;
+            p = proc;
+            proc = null; // its watcher must not start another on the stopped worker
+            attachedPid = 0;
+            shouldStopBridge = closingByUser && !bridgeStoppedByUser;
+        }
+        closeWakeSocket();
+        worker.shutdownNow();
+        setWake(false, "service destroyed");
+        if (shouldStopBridge) {
+            Userland u = userland;
+            Thread stopper = new Thread(() -> {
+                int pid = u.stopBridge(true);
+                if (p != null) {
+                    if (pid > 0) p.destroy();
+                    else p.destroyForcibly();
+                }
+                bridgeStoppedByUser = true;
+            }, "bridge-destroy");
+            stopper.start();
+            try {
+                stopper.join(4000);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
         super.onDestroy();
     }
 
@@ -156,11 +259,39 @@ public final class BridgeService extends Service {
         }
     }
 
+    /** Keeps foreground service priority on an already-running bridge without restarting it. */
+    private void attachRunning(String reason) {
+        if (destroyed || closingByUser) return;
+        synchronized (procLock) {
+            if (proc != null || attachedPid > 0) return;
+        }
+        if (!userland.ready()) {
+            log("attach skipped (" + reason + "): the userland is not unpacked");
+            return;
+        }
+        int pid = userland.bridgePid();
+        if (pid <= 0) {
+            run(reason);
+            return;
+        }
+        synchronized (procLock) {
+            if (destroyed || closingByUser || proc != null || attachedPid > 0) return;
+            attachedPid = pid;
+        }
+        log("attached to running bridge pid " + pid + " (" + reason + ")");
+        Thread wakeWatch = new Thread(() -> watchAttachedWake(pid), "bridge-wake-attach");
+        wakeWatch.setDaemon(true);
+        wakeWatch.start();
+    }
+
     /** Stops the running bridge, if any, and starts a new one. On the worker thread. */
     private void run(String reason) {
-        if (destroyed) return;
+        if (destroyed || closingByUser) return;
+        synchronized (procLock) {
+            attachedPid = 0;
+        }
         stopBridge();
-        if (destroyed) return;
+        if (destroyed || closingByUser) return;
         if (!userland.ready()) {
             log("not started (" + reason + "): the userland is not unpacked");
             return;
@@ -369,6 +500,67 @@ public final class BridgeService extends Service {
         }
         if (proc == p && !p.isAlive()) {
             setWake(false, "bridge process gone");
+        }
+    }
+
+    /** Tracks /wake for an existing bridge we attached to without owning its Process handle. */
+    private void watchAttachedWake(int pid) {
+        String sockPath = userland.file(Bridge.SOCKET).getPath();
+        while (!destroyed && !closingByUser && attachedPid == pid && proc == null) {
+            LocalSocket s = new LocalSocket();
+            try {
+                s.connect(new LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM));
+                synchronized (procLock) {
+                    if (destroyed || closingByUser || attachedPid != pid || proc != null) break;
+                    wakeSocket = s;
+                }
+                OutputStream out = s.getOutputStream();
+                out.write("GET /wake HTTP/1.1\r\nHost: bridge\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                String status = reader.readLine();
+                if (status == null || !status.contains(" 200 ")) {
+                    throw new IOException("bad /wake status: " + status);
+                }
+                for (String h; (h = reader.readLine()) != null && !h.isEmpty(); ) {
+                    // skip HTTP response headers
+                }
+                for (String line; !destroyed && !closingByUser && attachedPid == pid && proc == null && (line = reader.readLine()) != null; ) {
+                    if (line.isEmpty()) continue;
+                    try {
+                        boolean busy = new JSONObject(line).optBoolean("busy", false);
+                        if (attachedPid == pid && proc == null && !destroyed && !closingByUser) {
+                            setWake(busy, busy ? "bridge active" : "bridge idle");
+                        }
+                    } catch (JSONException ignored) {
+                        // ignore malformed line
+                    }
+                }
+            } catch (IOException ignored) {
+                // socket closed or bridge exited
+            } finally {
+                synchronized (procLock) {
+                    if (wakeSocket == s) wakeSocket = null;
+                }
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                    // already closed
+                }
+            }
+            if (destroyed || closingByUser || attachedPid != pid || proc != null) break;
+            if (userland.bridgePid() != pid) {
+                synchronized (procLock) {
+                    if (attachedPid == pid) attachedPid = 0;
+                }
+                setWake(false, "attached bridge gone");
+                break;
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
         }
     }
 

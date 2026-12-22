@@ -346,6 +346,7 @@ final class Bridge {
     void connect(boolean restart, java.util.function.Consumer<String> done) {
         submit(() -> {
             String result;
+            boolean startedBridge = false;
             if (!userland.ready()) {
                 // Under root chroot, an older bridge running as uid=0 can survive an APK update;
                 // stop it before unpacking the new userland so the next connect starts fresh.
@@ -359,6 +360,7 @@ final class Bridge {
                     double oldStarted = restart ? healthStarted(exchange("GET", "/health", null)) : 0;
                     if (oldStarted == 0) oldStarted = lastStarted;
                     pendingNotStarted = oldStarted;
+                    startedBridge = true;
                     run(why);
                     result = waitUntilUp(oldStarted);
                 }
@@ -368,7 +370,9 @@ final class Bridge {
                 pendingNotStarted = 0;
             }
             String r = result;
+            boolean shouldAttach = "ok".equals(r) && !startedBridge;
             postUi(() -> {
+                if (shouldAttach) BridgeService.attach(context, "attached to running bridge");
                 if ("ok".equals(r)) {
                     linkAssumedUp.set(true);
                     if (!closed && reading.compareAndSet(false, true)) submit(this::readEvents);

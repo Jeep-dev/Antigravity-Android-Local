@@ -36,7 +36,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 16  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 17  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -4774,6 +4774,11 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64  # the app opens many connections at once when it starts
 
+    def process_request_thread(self, request, client_address):
+        if _peercred_enabled():
+            _track_app_peer(request)
+        return super().process_request_thread(request, client_address)
+
     def server_bind(self):
         """Over a socket file left by a bridge before (only one bridge runs: replace_running_bridge),
         readable by this app alone."""
@@ -4801,6 +4806,161 @@ def running_bridge():
         return pid if pid != os.getpid() else None
     except (OSError, ValueError):
         return None
+
+
+_owner_lock = threading.Lock()
+_owner_pid = None
+_owner_pkg = None
+_shutdown_hook = None
+
+
+def _peercred_enabled():
+    """True only when running inside the Android root chroot with an app UID."""
+    return os.environ.get('AGY_RUNTIME') == 'chroot' and _APP_UID is not None and hasattr(socket, 'SO_PEERCRED')
+
+
+def _read_proc_pkg(pid):
+    """Returns the Android main process package name for pid if it belongs to Antigravity, else None."""
+    try:
+        with open('/proc/%d/cmdline' % pid, 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    name = raw.split(b'\0', 1)[0].decode('utf-8', 'ignore').strip()
+    if not name or ':' in name or '/' in name or 'antigravity' not in name:
+        return None
+    return name
+
+
+def _track_app_peer(sock):
+    """Records the connecting host app PID/package via Unix SO_PEERCRED (never trusts HTTP headers)."""
+    global _owner_pid, _owner_pkg
+    try:
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+        peer_pid, peer_uid, _ = struct.unpack('3i', creds)
+    except OSError:
+        return
+    if peer_uid != _APP_UID or peer_pid <= 1 or peer_pid == os.getpid():
+        return
+    pkg = _read_proc_pkg(peer_pid)
+    if not pkg:
+        return
+    with _owner_lock:
+        if _owner_pid != peer_pid or _owner_pkg != pkg:
+            _owner_pid = peer_pid
+            _owner_pkg = pkg
+
+
+def _classify_app_exit(exit_info_text, pid):
+    """Classifies the ApplicationExitInfo entry matching `pid` as ('stop'|'keep'|'unknown', detail)."""
+    if not exit_info_text or pid <= 0:
+        return ('unknown', '')
+    pid_re = re.compile(r'\bpid=%d\b' % pid)
+    for block in exit_info_text.split('ApplicationExitInfo #')[1:]:
+        if not pid_re.search(block):
+            continue
+        rm = re.search(r'\breason=(\d+)\b', block)
+        sm = re.search(r'\bsubreason=(\d+)\b', block)
+        dm = re.search(r'^\s*description=(.*)$', block, re.MULTILINE)
+        reason = int(rm.group(1)) if rm else -1
+        subreason = int(sm.group(1)) if sm else -1
+        desc = dm.group(1).strip() if dm else ''
+        if desc == 'null':
+            desc = ''
+        if reason == 10:  # ApplicationExitInfo.REASON_USER_REQUESTED
+            low = desc.lower()
+            if subreason == 11 or 'package update' in low or 'due to install' in low or 'app update' in low:
+                return ('keep', desc or 'package updated')
+            return ('stop', desc or 'USER REQUESTED (subreason=%d)' % subreason)
+        return ('keep', desc or 'reason=%d' % reason)
+    return ('unknown', '')
+
+
+def _app_has_recent_task(recents_text, pkg):
+    """True/False if recents output is valid and shows whether `pkg` still has a task card, else None."""
+    if not recents_text or 'Recent #' not in recents_text or not pkg:
+        return None
+    pat = re.compile(r'(?::|\bcmp=)' + re.escape(pkg) + r'(?:[/"\s\}]|$)')
+    return bool(pat.search(recents_text))
+
+
+def _run_host_dumpsys(args, timeout=4):
+    try:
+        res = subprocess.run(
+            ['/system/bin/dumpsys'] + list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors='replace',
+            timeout=timeout,
+        )
+        return res.stdout if res.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def _request_shutdown(reason):
+    hook = _shutdown_hook
+    if hook is not None:
+        hook(reason)
+
+
+def _owner_watcher():
+    """Shuts the bridge down cleanly when the host app is swiped away / force-stopped (even when
+    ROMs like HyperOS send SIGKILL directly without calling onTaskRemoved or onDestroy), while
+    keeping the bridge alive across LOW_MEMORY / CRASH / system freezer kills."""
+    global _owner_pid
+    while True:
+        time.sleep(2.0)
+        with _owner_lock:
+            pid, pkg = _owner_pid, _owner_pkg
+        if not pid or not pkg:
+            continue
+        if _read_proc_pkg(pid) == pkg:
+            continue
+        # Allow ActivityManager a moment to record ApplicationExitInfo and let a quick relaunch attach.
+        time.sleep(0.4)
+        with _owner_lock:
+            if _owner_pid != pid:
+                continue
+        verdict, detail = 'unknown', ''
+        for attempt in range(3):
+            out = _run_host_dumpsys(['activity', 'exit-info', pkg])
+            verdict, detail = _classify_app_exit(out, pid)
+            if verdict != 'unknown':
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+                with _owner_lock:
+                    if _owner_pid != pid:
+                        verdict = 'replaced'
+                        break
+        if verdict == 'replaced':
+            continue
+        with _owner_lock:
+            if _owner_pid != pid:
+                continue
+        if verdict == 'stop':
+            log('app pid %d (%s) closed by user (%s); shutting down bridge' % (pid, pkg, detail))
+            _request_shutdown('app closed: ' + detail)
+            return
+        if verdict == 'unknown':
+            has_task = _app_has_recent_task(_run_host_dumpsys(['activity', 'recents']), pkg)
+            with _owner_lock:
+                if _owner_pid != pid:
+                    continue
+            if has_task is False:
+                log('app pid %d (%s) gone with no recent task; shutting down bridge' % (pid, pkg))
+                _request_shutdown('app gone and no recent task')
+                return
+            log('app pid %d (%s) gone (exit-info unknown); keeping bridge alive' % (pid, pkg))
+        else:
+            log('app pid %d (%s) exited by system (%s); keeping bridge alive' % (pid, pkg, detail))
+        with _owner_lock:
+            if _owner_pid == pid:
+                _owner_pid = None
 
 
 _lock = None
@@ -4893,7 +5053,26 @@ def log(text):
                 _log_fp = None
 
 
+def _cleanup_own_state_files(sock_path):
+    """Removes PID_FILE and socket only if this process still owns PID_FILE."""
+    try:
+        with open(PID_FILE) as f:
+            owner = f.read().strip()
+    except OSError:
+        return
+    if owner != str(os.getpid()):
+        return
+    for p in (sock_path, PID_FILE):
+        if not p:
+            continue
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def main():
+    global _shutdown_hook
     parser = argparse.ArgumentParser()
     parser.add_argument('--socket', default=SOCKET_FILE)
     parser.add_argument('--reason', default='')
@@ -4905,6 +5084,7 @@ def main():
     sig_r, sig_w = os.pipe()
     os.set_blocking(sig_w, False)
     shutdown_started = [False]
+    shutdown_reason = [None]
 
     def _shutdown_worker():
         global _wake_closing
@@ -4916,7 +5096,8 @@ def main():
         try:
             _wake_closing = True
             wake_notify()
-            log('stop pid %d: signal %d' % (os.getpid(), signum))
+            why = shutdown_reason[0] or ('signal %d' % signum)
+            log('stop pid %d: %s' % (os.getpid(), why))
             login.cancel()
             voice_dictator.stop('bridge shutdown', sync=True)
             net_proxy.stop()
@@ -4940,18 +5121,28 @@ def main():
                         except (OSError, subprocess.TimeoutExpired):
                             pass
         finally:
+            _cleanup_own_state_files(args.socket)
             os._exit(0)
 
     threading.Thread(target=_shutdown_worker, daemon=True).start()
 
-    def shutdown(signum, _frame):
+    def trigger_shutdown(reason=None, signum=0):
         if shutdown_started[0]:
-            os._exit(0)
+            if signum:
+                os._exit(0)
+            return
         shutdown_started[0] = True
+        if reason:
+            shutdown_reason[0] = reason
         try:
             os.write(sig_w, bytes([signum & 0xFF]))
         except OSError:
+            _cleanup_own_state_files(args.socket)
             os._exit(0)
+
+    def shutdown(signum, _frame):
+        trigger_shutdown(signum=signum)
+    _shutdown_hook = lambda reason: trigger_shutdown(reason=reason, signum=0)
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -4976,6 +5167,8 @@ def main():
         warm()
         find_models()
     threading.Thread(target=reaper, daemon=True).start()
+    if _peercred_enabled():
+        threading.Thread(target=_owner_watcher, daemon=True).start()
     threading.Thread(target=startup_warm, daemon=True).start()
     threading.Thread(target=find_agy_info, daemon=True).start()
     server.serve_forever()

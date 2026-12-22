@@ -1,6 +1,7 @@
 package com.jeep.antigravity;
 
 import android.app.Application;
+import android.content.pm.ShortcutManager;
 import android.util.Log;
 
 import java.io.File;
@@ -8,6 +9,7 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
 
@@ -27,6 +29,11 @@ public final class App extends Application {
             }
             if (before != null) before.uncaughtException(thread, e);
         });
-        TerminalActivity.publishShortcuts(this);
+        try {
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            if (sm != null) sm.removeDynamicShortcuts(Arrays.asList("terminal_new", "terminal_debian"));
+        } catch (Throwable ignored) {
+            // best-effort cleanup of shortcuts published by earlier builds with a built-in terminal
+        }
     }
 }

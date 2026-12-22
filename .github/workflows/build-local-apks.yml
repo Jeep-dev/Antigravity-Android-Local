@@ -1,0 +1,99 @@
+name: Build Local & Terminal APKs
+on:
+  push:
+    branches:
+      - fix/swipe-close-standalone-term
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Antigravity-Android-Local
+        uses: actions/checkout@v4
+
+      - name: Test the bridge
+        run: |
+          python3 -I code/src/test/python/test_bridge_http.py
+          python3 -I code/src/test/python/test_bridge_accounts.py
+          python3 -I code/src/test/python/test_bridge_wakeup.py
+          python3 -I code/src/test/python/test_bridge_warm.py
+          python3 -I code/src/test/python/test_bridge_owner.py
+          python3 -I code/src/test/python/test_bridge_wake.py
+          python3 -I code/src/test/python/test_bridge_bugs.py
+          python3 -I code/src/test/python/test_bridge_owner_exit.py
+
+      - name: Prepare existing userland metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUNTIME_ID=$(cat code/runtime/*.sh | sha256sum | cut -c1-16)
+          echo "RUNTIME_ID=$RUNTIME_ID"
+          tag="runtime-$RUNTIME_ID"
+          mkdir -p userland code/src/main/assets/runtime
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p rootfs.tar.xz -D userland --clobber
+          echo "$RUNTIME_ID" > code/src/main/assets/runtime/id
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/rootfs.tar.xz" > code/src/main/assets/runtime/rootfs.url
+          sha256sum userland/rootfs.tar.xz | cut -d' ' -f1 > code/src/main/assets/runtime/rootfs.sha256
+          ls -la code/src/main/assets/runtime
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Unit tests (Antigravity)
+        run: gradle --no-daemon :code:testDebugUnitTest --tests com.jeep.antigravity.ChatTest --tests com.jeep.antigravity.ChatEventsTest --tests com.jeep.antigravity.FindTest
+
+      - name: Decode signing keystore
+        env:
+          KEY_B64: ${{ secrets.AGY_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEY_B64" ]; then
+            echo "::error::AGY_KEYSTORE_B64 missing"
+            exit 1
+          fi
+          printf '%s' "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/app.p12"
+
+      - name: Build signed Antigravity Local APK
+        env:
+          AGY_LOCAL: '1'
+          AGY_KEYSTORE_FILE: ${{ runner.temp }}/app.p12
+          AGY_KEYSTORE_PASSWORD: ${{ secrets.AGY_KEYSTORE_PASSWORD }}
+          AGY_KEY_PASSWORD: ${{ secrets.AGY_KEY_PASSWORD }}
+        run: |
+          gradle --no-daemon :code:assembleRelease
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify code/build/outputs/apk/release/code-release.apk
+          mkdir -p out
+          cp code/build/outputs/apk/release/code-release.apk out/Antigravity-local.apk
+
+      - name: Checkout standalone terminal
+        uses: actions/checkout@v4
+        with:
+          repository: Jeep-dev/terminal
+          path: terminal
+
+      - name: Build & test signed Terminal APK
+        working-directory: terminal
+        env:
+          AGY_KEYSTORE_FILE: ${{ runner.temp }}/app.p12
+          AGY_KEYSTORE_PASSWORD: ${{ secrets.AGY_KEYSTORE_PASSWORD }}
+          AGY_KEY_PASSWORD: ${{ secrets.AGY_KEY_PASSWORD }}
+        run: |
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk ../out/AgyTerminal.apk
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: built-apks
+          path: |
+            out/Antigravity-local.apk
+            out/AgyTerminal.apk

@@ -9,8 +9,8 @@ android {
         // 28: agy and the userland's programs run from this app's files, which Android
         // allows only to apps targeting 28 or lower (as Termux does).
         targetSdk 28
-        versionCode 8
-        versionName '0.1.6-root'
+        versionCode 9
+        versionName '0.1.7-root'
         manifestPlaceholders = [appLabel: '@string/app_name']
         if (System.getenv('AGY_LOCAL')) {
             applicationIdSuffix '.local'
@@ -68,8 +68,6 @@ dependencies {
     implementation 'io.noties.markwon:ext-strikethrough:4.6.2'
     // Unpacks the userland (assets/runtime/rootfs.tar.xz).
     implementation 'org.tukaani:xz:1.9'
-    // The terminal (Settings → 终端): Termux's emulator and view, Apache 2.0.
-    implementation 'com.github.termux.termux-app:terminal-view:v0.118.3'
 
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.robolectric:robolectric:4.12.2'
