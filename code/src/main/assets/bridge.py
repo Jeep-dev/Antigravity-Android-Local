@@ -38,7 +38,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 22  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 23  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -5427,6 +5427,70 @@ def log(text):
                 _log_fp = None
 
 
+def _collect_mount_ns_pids(target_ns, host_ns, exclude_pids, proc_root='/proc'):
+    """Returns PIDs sharing target_ns (excluding exclude_pids); empty if target_ns is empty or equals host_ns."""
+    if not target_ns or not host_ns or target_ns == host_ns:
+        return []
+    pids = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid in exclude_pids:
+            continue
+        try:
+            ns = os.readlink(os.path.join(proc_root, name, 'ns', 'mnt'))
+        except OSError:
+            continue
+        if ns == target_ns:
+            pids.append(pid)
+    return pids
+
+
+def _reap_mount_ns_stragglers(timeout=1.5):
+    """Terminates detached processes (e.g. GradleDaemon, setsid workers) left inside this chroot's
+    isolated mount namespace. Never runs outside chroot or if mount namespace matches PID 1."""
+    if os.environ.get('AGY_RUNTIME') != 'chroot':
+        return 0
+    try:
+        my_ns = os.readlink('/proc/self/ns/mnt')
+        host_ns = os.readlink('/proc/1/ns/mnt')
+    except OSError:
+        return 0
+    if not my_ns or my_ns == host_ns:
+        return 0
+    exclude = {os.getpid()}
+    stragglers = _collect_mount_ns_pids(my_ns, host_ns, exclude)
+    if not stragglers:
+        return 0
+    for pid in stragglers:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.2, timeout)
+    remaining = stragglers
+    while time.monotonic() < deadline:
+        remaining = _collect_mount_ns_pids(my_ns, host_ns, exclude)
+        if not remaining:
+            break
+        time.sleep(0.1)
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if remaining:
+        time.sleep(0.2)
+    log('stop pid %d: reaped %d straggler process(es) in chroot mount ns (%d killed)' % (
+        os.getpid(), len(stragglers), len(remaining)))
+    return len(stragglers)
+
+
 def _cleanup_own_state_files(sock_path):
     """Removes PID_FILE and socket only if this process still owns PID_FILE."""
     try:
@@ -5493,6 +5557,7 @@ def main():
                             break
                         except (OSError, subprocess.TimeoutExpired):
                             pass
+            _reap_mount_ns_stragglers()
         finally:
             net_proxy.stop()
             _cleanup_own_state_files(args.socket)

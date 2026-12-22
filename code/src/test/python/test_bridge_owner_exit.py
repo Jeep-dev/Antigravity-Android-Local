@@ -135,6 +135,25 @@ class OwnerExitTest(unittest.TestCase):
         self.assertTrue(self.b._shutting_down)
         self.assertEqual(called, [('active owner', 222)])
 
+    def test_collect_mount_ns_pids_filters_safely(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as proc_root:
+            def mk(pid, ns):
+                ns_dir = os.path.join(proc_root, str(pid), 'ns')
+                os.makedirs(ns_dir, exist_ok=True)
+                os.symlink(ns, os.path.join(ns_dir, 'mnt'))
+
+            mk(1, 'mnt:[100]')
+            mk(10, 'mnt:[100]')   # host process: excluded
+            mk(20, 'mnt:[200]')   # self: excluded
+            mk(30, 'mnt:[200]')   # straggler in same chroot ns
+            mk(40, 'mnt:[300]')   # another namespace (e.g. terminal): excluded
+
+            # Refuses when target == host
+            self.assertEqual(self.b._collect_mount_ns_pids('mnt:[100]', 'mnt:[100]', {20}, proc_root=proc_root), [])
+            # Collects only stragglers in the chroot mount ns
+            self.assertEqual(self.b._collect_mount_ns_pids('mnt:[200]', 'mnt:[100]', {20}, proc_root=proc_root), [30])
+
 
 if __name__ == '__main__':
     unittest.main()
