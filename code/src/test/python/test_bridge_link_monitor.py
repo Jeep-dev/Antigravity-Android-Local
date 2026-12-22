@@ -63,10 +63,10 @@ class LinkMonitorTest(unittest.TestCase):
 
         # Simulate a flap during the initial wait window.
         def flap():
-            time.sleep(0.3)
+            time.sleep(0.1)
             with open(self.sb_log, 'a', encoding='utf-8') as f:
                 f.write('+0000 2026-12-22 15:20:16 INFO network: updated default interface rmnet_data1, index 17, vpn disabled\n')
-            time.sleep(2.4)
+            time.sleep(0.7)
             chat.timing = None
 
         t = threading.Thread(target=flap, daemon=True)
@@ -83,7 +83,8 @@ class LinkMonitorTest(unittest.TestCase):
         chat.turn = 1
         chat.timing = {'sent': time.time()}
         emitted = []
-        chat.cc = lambda msg: emitted.append(msg)
+        t_start = time.monotonic()
+        chat.cc = lambda msg: emitted.append((time.monotonic() - t_start, msg))
 
         seq = [
             (True, 140, {'ok': True, 'eth_rx': 100000}, ''),
@@ -95,16 +96,16 @@ class LinkMonitorTest(unittest.TestCase):
         self.b.net_proxy.watched_tx = 500000
 
         def stopper():
-            time.sleep(4.6)
+            time.sleep(2.3)
             chat.timing = None
 
         t = threading.Thread(target=stopper, daemon=True)
         t.start()
         chat._watch_link(1, 100000, ('2026-12-22 15:20:15', 'wlan0'))
         t.join(2)
-        texts = [m.get('text', '') for m in emitted if m.get('status') == 'net']
-        self.assertTrue(any('已到 VPS' in x and '150ms' in x for x in texts), emitted)
-        self.assertTrue(any('手机→VPS 卡顿/失联' in x for x in texts), emitted)
+        arrived = [(dt, m.get('text', '')) for dt, m in emitted if m.get('status') == 'net' and '已到 VPS' in m.get('text', '')]
+        self.assertTrue(arrived and arrived[0][0] < 1.5 and '150ms' in arrived[0][1], emitted)
+        self.assertTrue(any('手机→VPS 卡顿/失联' in m.get('text', '') for _, m in emitted if m.get('status') == 'net'), emitted)
 
     def test_net_proxy_watched_stats_initial(self):
         tx, rx_at = self.b.net_proxy.watched_stats()

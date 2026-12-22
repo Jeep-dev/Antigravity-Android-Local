@@ -2443,21 +2443,23 @@ class Chat:
         while time.monotonic() < deadline:
             if not self._turn_waiting(turn):
                 return False
-            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         return self._turn_waiting(turn)
 
     def _watch_link(self, turn, tx0, iface0):
         """While waiting for the model's first output, watches sing-box interface switches and
-        probes the optional VPS status endpoint to distinguish local/link stalls from Google."""
+        probes the optional VPS status endpoint to distinguish local/link stalls from Google.
+        Polls quickly until arrival is confirmed, then backs off to keep overhead negligible."""
         has_probe = link_monitor.configured()
         vps0 = None
         if has_probe:
             ok, _, data, _ = link_monitor.probe_vps()
             if ok:
                 vps0 = data
-        if not self._wait_turn(turn, 2.0):
+        if not self._wait_turn(turn, 0.3):
             return
         flapped_text = None
+        arrived = False
         while self._turn_waiting(turn):
             iface_now = link_monitor.latest_iface()
             if iface0 is not None and iface_now is not None and iface_now != iface0:
@@ -2465,15 +2467,17 @@ class Chat:
             if flapped_text:
                 if not self._emit_net_status(turn, flapped_text, warn=True):
                     return
-                if not self._wait_turn(turn, 2.0):
+                if not self._wait_turn(turn, 1.5):
                     return
                 continue
+            interval = 1.5 if arrived else 0.4
             if has_probe:
                 ok, rtt_ms, data, err = link_monitor.probe_vps()
                 if not self._turn_waiting(turn):
                     return
                 if not ok:
                     text, warn = '手机→VPS 卡顿/失联（%s）' % err, True
+                    interval = 1.5
                 else:
                     local_tx_delta = max(0, net_proxy.watched_stats()[0] - tx0)
                     if vps0 is None:
@@ -2482,6 +2486,8 @@ class Chat:
                     else:
                         eth_rx_delta = max(0, int(data.get('eth_rx') or 0) - int(vps0.get('eth_rx') or 0))
                         if local_tx_delta >= 1024 and eth_rx_delta >= local_tx_delta:
+                            arrived = True
+                            interval = 1.5
                             text, warn = '已到 VPS（%s · RTT %dms）· 等 Google 响应' % (_fmt_bytes(local_tx_delta), rtt_ms), False
                         elif local_tx_delta >= 1024 and rtt_ms >= 800:
                             text, warn = '上传至 VPS 偏慢（%s/%s · RTT %dms）' % (_fmt_bytes(eth_rx_delta), _fmt_bytes(local_tx_delta), rtt_ms), True
@@ -2489,7 +2495,7 @@ class Chat:
                             text, warn = 'VPS 在线（RTT %dms）· 等 Google 响应' % rtt_ms, False
                 if not self._emit_net_status(turn, text, warn=warn):
                     return
-            if not self._wait_turn(turn, 2.0):
+            if not self._wait_turn(turn, interval):
                 return
 
     def answered(self, slot):
