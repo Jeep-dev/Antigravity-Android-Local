@@ -1,5 +1,6 @@
 name: Build Local & Terminal APKs
 on:
+  workflow_dispatch:
   push:
     branches:
       - fix/swipe-close-standalone-term
