@@ -391,6 +391,7 @@ final class Drawer extends Part {
             chat.sessionId = id;
             chat.cwd = folder;
             chat.loaded = false;
+            agent.restoreSessionModel(chat);
             app.chats.put(key, chat);
             app.bySession.put(id, key);
         }

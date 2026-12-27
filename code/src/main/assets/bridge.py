@@ -38,7 +38,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = 23  # Bridge VERSION in the app: an app update replaces an older running bridge
+VERSION = 24  # Bridge VERSION in the app: an app update replaces an older running bridge
 HOME = os.path.expanduser('~')
 _APP_UID = int(os.environ['AGY_APP_UID']) if os.environ.get('AGY_APP_UID', '').isdigit() else None
 
@@ -2319,6 +2319,7 @@ class Chat:
                 try:
                     agy.request('session/set_model', {'sessionId': self.session_id, 'modelId': want}, timeout=30)
                     self.agy_model = want
+                    save_history_model(self.session_id, want)
                     log('chat %s: model %s' % ((self.key or self.session_id or '-')[:8], want))
                 except RpcError as e:
                     log('chat %s: model %s refused: %s' % ((self.key or self.session_id or '-')[:8], want, e))
@@ -2386,8 +2387,9 @@ class Chat:
                 self.turn_start = len(self.transcript.messages)
             deleted = self.deleted
             view = self.transcript.view()
+            model = None if (self.model or self.effort) else self.agy_model
         if not deleted:
-            save_history(self.session_id, view, self.cwd)
+            save_history(self.session_id, view, self.cwd, model)
         log('chat %s: session %s loaded (%d messages)' % ((self.key or '-')[:8], self.session_id, len(view)))
 
     def prompt(self, text, images, message_uuid, turn=None):
@@ -2612,7 +2614,7 @@ class Chat:
             self.used = time.time()
             deleted = self.deleted
             if not deleted and self.session_id and self.transcript is not None:
-                snap = (self.session_id, self.transcript.view(), self.cwd)
+                snap = (self.session_id, self.transcript.view(), self.cwd, self.agy_model)
         try:
             for request_id, (rid, options, tid) in left.items():
                 agy.respond(rid, {'outcome': {'outcome': 'cancelled'}})
@@ -2930,7 +2932,8 @@ def _warm_saved_session(data):
                 chat.cwd = cand
         if data.get('model') is not None:
             chat.model = data.get('model') or None
-        if data.get('effort') is not None:
+            chat.effort = data.get('effort') or None
+        elif data.get('effort') is not None:
             chat.effort = data.get('effort') or None
         if data.get('mode') is not None:
             chat.mode = data.get('mode') or None
@@ -2938,6 +2941,11 @@ def _warm_saved_session(data):
         return
     try:
         chat.ready_session()
+        with chat.lock:
+            reported = chat.agy_model
+            key = chat.key or session_id
+        if reported:
+            hub.emit(key, 'model', {'session_id': session_id, 'model': reported})
     except (AgyError, RpcError, OSError) as e:
         log('chat %s: preload skipped: %s' % ((chat.key or session_id)[:8], e))
 
@@ -3125,7 +3133,7 @@ def history_path(session_id):
 history_lock = threading.Lock()
 
 
-def save_history(session_id, messages, cwd):
+def save_history(session_id, messages, cwd, model=None):
     """The transcript as the app shows it, with when agy last changed the session (read again when it
     has changed since: continued in the terminal)."""
     row = session_row(session_id)
@@ -3133,11 +3141,34 @@ def save_history(session_id, messages, cwd):
         with history_lock:
             if session_id in read_json_cached(HIDDEN_FILE, []):
                 return
-            write_json(history_path(session_id), {'stamp': row['stamp'] if row else '', 'cwd': cwd, 'messages': messages}, indent=None)
+            if not model:
+                model = read_json(history_path(session_id), {}).get('model')
+            payload = {'stamp': row['stamp'] if row else '', 'cwd': cwd, 'messages': messages}
+            if model:
+                payload['model'] = model
+            write_json(history_path(session_id), payload, indent=None)
         with _search_lock:
             _search_cache.pop(session_id, None)
     except OSError as e:
         log('history %s not kept: %s' % (session_id, e))
+
+
+def save_history_model(session_id, model):
+    """Records a session's active model in its cached history file when one already exists."""
+    if not session_id or not model or not safe_id(session_id):
+        return
+    path = history_path(session_id)
+    try:
+        with history_lock:
+            if session_id in read_json_cached(HIDDEN_FILE, []) or not os.path.exists(path):
+                return
+            saved = read_json(path, {})
+            if not saved or saved.get('model') == model:
+                return
+            saved['model'] = model
+            write_json(path, saved, indent=None)
+    except OSError as e:
+        log('history model %s not kept: %s' % (session_id, e))
 
 
 def keep_images(session_id, n, images):
@@ -3243,7 +3274,7 @@ def load_history(session_id, fast=False):
     saved = read_json(history_path(session_id), {})
     if saved and (row is None or saved.get('stamp') == row['stamp']):
         return {'id': session_id, 'messages': saved.get('messages', []), 'cwd': saved.get('cwd') or (row or {}).get('cwd', ''),
-                'title': titles.get(session_id), 'model': None, 'context': 0}
+                'title': titles.get(session_id), 'model': saved.get('model'), 'context': 0}
     if row is None:
         return None
     if fast and saved:
@@ -3252,7 +3283,7 @@ def load_history(session_id, fast=False):
                 refreshing_history.add(session_id)
                 threading.Thread(target=_refresh_history, args=(session_id,), daemon=True).start()
         return {'id': session_id, 'messages': saved.get('messages', []), 'cwd': saved.get('cwd') or row['cwd'],
-                'title': titles.get(session_id), 'model': None, 'context': 0, 'stale': True}
+                'title': titles.get(session_id), 'model': saved.get('model'), 'context': 0, 'stale': True}
     if chat is None:
         with chats_lock:
             for c in chats.values():
@@ -3270,7 +3301,7 @@ def load_history(session_id, fast=False):
     except (AgyError, RpcError) as e:
         if saved:  # an older copy, rather than nothing
             return {'id': session_id, 'messages': saved.get('messages', []), 'cwd': row['cwd'],
-                    'title': titles.get(session_id), 'model': None, 'context': 0}
+                    'title': titles.get(session_id), 'model': saved.get('model'), 'context': 0}
         raise AgyError(friendly(str(e)))
     with chat.lock:
         return {'id': session_id, 'messages': chat.transcript.view(chat.turn_start if chat.running else None),

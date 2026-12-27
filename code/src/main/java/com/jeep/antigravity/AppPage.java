@@ -68,6 +68,7 @@ final class AppPage extends Part {
                 if (status != 200) { toast("没能清空：" + data.optString("error", "HTTP " + status)); return; }
                 app.chats.clear();
                 app.bySession.clear();
+                agent.clearSessionModels();
                 app.switchTo(app.newChat());
                 app.drawer.keepSessions(new JSONArray());
                 app.drawer.loadSessions();

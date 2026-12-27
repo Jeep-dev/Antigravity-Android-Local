@@ -6,7 +6,7 @@
     "defaultCwd": "<T>/home/work",
     "home": "<T>/home",
     "ok": true,
-    "version": 23
+    "version": 24
    },
    "req": "GET /health ",
    "status": 200
@@ -1072,7 +1072,7 @@
       "uuid": null
      }
     ],
-    "model": null,
+    "model": "claude-opus-5-5-high",
     "title": "Tools talk"
    },
    "req": "GET /history?id=<uuid> ",

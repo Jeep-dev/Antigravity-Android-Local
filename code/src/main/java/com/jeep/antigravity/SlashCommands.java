@@ -99,17 +99,13 @@ final class SlashCommands extends Part {
                 return true;
             case "model":
                 if (arg.isEmpty()) { app.pickers.modelSheet(); return true; }
-                agent.model = arg;
-                prefs.edit().putString("model", agent.model).apply();
-                app.screen.updateChrome();
+                app.pickers.pickModel(app.current, arg);
                 return true;
             case "effort": {
                 String a = arg.toLowerCase(Locale.ROOT);
-                List<String> levels = agent.effortsOf(agent.model);
+                List<String> levels = agent.effortsOf(agent.chatModel(app.current));
                 if (a.isEmpty() || (!levels.isEmpty() && !levels.contains(a))) { app.pickers.modelSheet(); return true; }
-                agent.effort = a;
-                prefs.edit().putString("effort", agent.effort).apply();
-                app.screen.updateChrome();
+                app.pickers.pickEffort(app.current, a);
                 return true;
             }
             default:

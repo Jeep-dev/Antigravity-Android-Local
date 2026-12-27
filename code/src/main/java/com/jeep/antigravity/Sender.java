@@ -132,6 +132,7 @@ final class Sender extends Part {
             if (!t.isEmpty() && t.length() <= SHORT_TITLE) chat.title = t;
         }
         if (chat.cwd == null || chat.cwd.isEmpty()) chat.cwd = agent.cwd.isEmpty() ? agent.defaultCwd : agent.cwd;
+        chat.sentModelRevision = chat.modelRevision;
         long token = ++chat.turnSeq;
         chat.running = true;
         chat.stopping = false;
@@ -275,8 +276,10 @@ final class Sender extends Part {
         if (full.length() > 0) content.put(obj("type", "text", "text", full.toString()));
         long sentAt = System.currentTimeMillis();
         String mid = inserted != null ? inserted.uuid : java.util.UUID.randomUUID().toString();
+        String m = chat.pickedModel;
+        String e = chat.pickedEffort;
         JSONObject body = obj("chat", chat.key, "sessionId", chat.sessionId, "cwd", chat.cwd,
-                "model", agent.model.isEmpty() ? null : agent.model, "effort", agent.effort.isEmpty() ? null : agent.effort,
+                "model", m == null || m.isEmpty() ? null : m, "effort", e == null || e.isEmpty() ? null : e,
                 "mode", agent.mode.isEmpty() ? null : agent.mode,
                 "content", content, "mid", mid,
                 "uuid", inserted != null ? inserted.uuid : null);
@@ -403,9 +406,11 @@ final class Sender extends Part {
     void opened(Chat chat) {
         if (chat == null || chat.running || !app.link.linked) return;
         warmedAt = android.os.SystemClock.uptimeMillis();
+        String m = chat.pickedModel;
+        String e = chat.pickedEffort;
         bridge.post("/open", obj("chat", chat.key, "sessionId", chat.sessionId, "cwd", chat.cwd,
-                "model", agent.model.isEmpty() ? null : agent.model,
-                "effort", agent.effort.isEmpty() ? null : agent.effort,
+                "model", m == null || m.isEmpty() ? null : m,
+                "effort", e == null || e.isEmpty() ? null : e,
                 "mode", agent.mode.isEmpty() ? null : agent.mode), null);
     }
 

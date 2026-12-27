@@ -80,6 +80,10 @@ final class Chat {
 
     final String key;
     String sessionId, title = "", cwd = "", model;
+    /** Base model id and thinking level for this conversation (null before a saved chat's model is known). */
+    String pickedModel, pickedEffort;
+    /** Bumped whenever the user picks a model or thinking level on this conversation. */
+    long modelRevision, sentModelRevision;
     final List<Msg> messages = new ArrayList<>();
     boolean running, stopping, loaded = true;
     /** The last turn ended because it was stopped: queued messages then wait to be sent by hand. */
@@ -135,6 +139,11 @@ final class Chat {
     }
 
     Chat(String key) { this.key = key; }
+
+    /** True before this conversation has a session or any messages (picking a model also updates new-chat defaults). */
+    boolean isUnsent() {
+        return sessionId == null && messages.isEmpty() && !running;
+    }
 
     static String newKey() {
         return "n-" + Long.toString(System.currentTimeMillis(), 36) + Integer.toString(new Random().nextInt(1 << 20), 36);

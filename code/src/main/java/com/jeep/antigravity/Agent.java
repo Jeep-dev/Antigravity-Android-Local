@@ -32,6 +32,11 @@ final class Agent extends Part {
     boolean auth = true;
     /** settings.json is there but did not read as JSON: a change saved over it would lose it. */
     boolean settingsBroken;
+    private static final int MAX_SESSION_MODELS = 300;
+    private static final java.util.regex.Pattern MODEL_EFFORT =
+            java.util.regex.Pattern.compile("^(.*)-(low|medium|high|xhigh|max)$", java.util.regex.Pattern.CASE_INSENSITIVE);
+    /** Saved model and thinking level per conversation id: sessionId -> {m, e, t}. */
+    private JSONObject sessionModels = new JSONObject();
 
     Agent(MainActivity app) {
         super(app);
@@ -44,6 +49,7 @@ final class Agent extends Part {
         try { fill(efforts, new JSONArray(prefs.getString("efforts", "[]"))); } catch (JSONException ignored) {}
         try { fill(permissionModes, new JSONArray(prefs.getString("permissionModes", "[]"))); } catch (JSONException ignored) {}
         try { claudeModels = new JSONArray(prefs.getString("claudeModels", "[]")); } catch (JSONException ignored) {}
+        try { sessionModels = new JSONObject(prefs.getString("sessionModels", "{}")); } catch (JSONException ignored) {}
         try {
             JSONArray saved = new JSONArray(prefs.getString("commands", "[]"));
             for (int i = 0; i < saved.length(); i++) commands.add(saved.optString(i));
@@ -106,6 +112,83 @@ final class Agent extends Part {
     /** The thinking level in use: picked here, else agy's own setting. */
     String effortInUse() {
         return !effort.isEmpty() ? effort : configEffort;
+    }
+
+    /** Effective base model for a conversation: its own choice, else the default for new conversations. */
+    String chatModel(Chat chat) {
+        return chat != null && chat.pickedModel != null ? chat.pickedModel : model;
+    }
+
+    /** Effective explicit thinking level for a conversation: its own choice, else the default for new conversations. */
+    String chatEffort(Chat chat) {
+        return chat != null && chat.pickedEffort != null ? chat.pickedEffort : effort;
+    }
+
+    /** Thinking level shown/active for a conversation: its own choice, else agy's default level. */
+    String chatEffortInUse(Chat chat) {
+        String e = chatEffort(chat);
+        return !e.isEmpty() ? e : configEffort;
+    }
+
+    /** Splits a reported agy modelId (e.g. "gemini-4-neon-xhigh") into {base, effort}. */
+    String[] splitModel(String raw) {
+        if (raw == null || raw.isEmpty()) return new String[]{"", ""};
+        for (int i = 0; i < claudeModels.length(); i++) {
+            JSONObject cm = claudeModels.optJSONObject(i);
+            if (cm != null && raw.equals(cm.optString("value"))) return new String[]{raw, ""};
+        }
+        java.util.regex.Matcher m = MODEL_EFFORT.matcher(raw);
+        if (m.matches() && !m.group(1).isEmpty()) {
+            return new String[]{m.group(1), m.group(2).toLowerCase(Locale.ROOT)};
+        }
+        return new String[]{raw, ""};
+    }
+
+    void saveSessionModel(String sessionId, String m, String e) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        try {
+            JSONObject entry = new JSONObject();
+            entry.put("m", m == null ? "" : m);
+            entry.put("e", e == null ? "" : e);
+            entry.put("t", System.currentTimeMillis());
+            sessionModels.put(sessionId, entry);
+            while (sessionModels.length() > MAX_SESSION_MODELS) {
+                String oldestKey = null;
+                long oldestTime = Long.MAX_VALUE;
+                java.util.Iterator<String> it = sessionModels.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject v = sessionModels.optJSONObject(k);
+                    long t = v == null ? 0L : v.optLong("t", 0L);
+                    if (t < oldestTime) { oldestTime = t; oldestKey = k; }
+                }
+                if (oldestKey == null) break;
+                sessionModels.remove(oldestKey);
+            }
+            prefs.edit().putString("sessionModels", sessionModels.toString()).apply();
+        } catch (JSONException ignored) {
+            // plain strings/long
+        }
+    }
+
+    boolean restoreSessionModel(Chat chat) {
+        if (chat == null || chat.sessionId == null || chat.sessionId.isEmpty()) return false;
+        JSONObject entry = sessionModels.optJSONObject(chat.sessionId);
+        if (entry == null) return false;
+        chat.pickedModel = entry.optString("m", "");
+        chat.pickedEffort = entry.optString("e", "");
+        return true;
+    }
+
+    void dropSessionModel(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty() || !sessionModels.has(sessionId)) return;
+        sessionModels.remove(sessionId);
+        prefs.edit().putString("sessionModels", sessionModels.toString()).apply();
+    }
+
+    void clearSessionModels() {
+        sessionModels = new JSONObject();
+        prefs.edit().remove("sessionModels").apply();
     }
 
     String readFile(java.io.File f) {

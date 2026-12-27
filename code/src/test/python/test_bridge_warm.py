@@ -44,7 +44,7 @@ class BridgeWarmTest(unittest.TestCase):
         self.b.agy.ensure = lambda timeout=90: None
         self.b.agy.alive = lambda: True
         self.b.agy_path = lambda: '/fake/agy'
-        self.b.save_history = lambda sid, view, cwd: None
+        self.b.save_history = lambda sid, view, cwd, model=None: None
         self.calls = []
         self.seq = 0
         self.removed = []
@@ -115,6 +115,39 @@ class BridgeWarmTest(unittest.TestCase):
         self.assertEqual(chat.commands, ['compact'])
         self.assertEqual(self.calls, [])
 
+    def test_warm_saved_session_preserves_model_when_unspecified_and_emits_model(self):
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': '1', 'steps': 2}
+        before = self.b.hub.seq
+        self.b.warm({'chat': 'chat-old', 'sessionId': 'old-1', 'cwd': self.work})
+        self.assertEqual([c[0] for c in self.calls], ['session/load'])
+        events = [e for e in self.b.hub.after(before, 0) if e['kind'] == 'model']
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['chat'], 'chat-old')
+        self.assertEqual(events[0]['data'], {'session_id': 'old-1', 'model': 'gemini-4-argon-medium'})
+
+    def test_warm_saved_session_clears_effort_when_model_changed_without_effort(self):
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': '1', 'steps': 2}
+        chat = self.b.chat_for('chat-sw', 'sw-1')
+        chat.model = 'gemini-4-hydrogen'
+        chat.effort = 'high'
+        self.b.warm({'chat': 'chat-sw', 'sessionId': 'sw-1', 'cwd': self.work, 'model': 'claude-opus-5-5', 'effort': None})
+        self.assertEqual(chat.model, 'claude-opus-5-5')
+        self.assertIsNone(chat.effort)
+
+    def test_save_and_load_history_persists_session_model(self):
+        self.b.save_history = self.orig_save_history
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': 'st-1', 'steps': 2}
+        self.b.save_history('hist-1', [{'role': 'user', 'text': 'hi'}], self.work, 'claude-opus-5-5-medium')
+        loaded = self.b.load_history('hist-1')
+        self.assertEqual(loaded['model'], 'claude-opus-5-5-medium')
+        # Re-saving without a model preserves the saved model instead of clearing it.
+        self.b.save_history('hist-1', [{'role': 'user', 'text': 'hi'}], self.work, None)
+        loaded2 = self.b.load_history('hist-1')
+        self.assertEqual(loaded2['model'], 'claude-opus-5-5-medium')
+        # save_history_model updates the cached model in place.
+        self.b.save_history_model('hist-1', 'gemini-4-hydrogen-high')
+        self.assertEqual(self.b.load_history('hist-1')['model'], 'gemini-4-hydrogen-high')
+
     def test_mismatched_spare_is_discarded_and_closed(self):
         self.b.warm({'cwd': self.work})
         self.calls.clear()
@@ -150,6 +183,39 @@ class BridgeWarmTest(unittest.TestCase):
         chat.ready_session()
 
         self.assertEqual(self.calls, [])
+
+    def test_warm_saved_session_preserves_model_when_unspecified_and_emits_model(self):
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': '1', 'steps': 2}
+        before = self.b.hub.seq
+        self.b.warm({'chat': 'chat-old', 'sessionId': 'old-1', 'cwd': self.work})
+        self.assertEqual([c[0] for c in self.calls], ['session/load'])
+        events = [e for e in self.b.hub.after(before, 0) if e['kind'] == 'model']
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['chat'], 'chat-old')
+        self.assertEqual(events[0]['data'], {'session_id': 'old-1', 'model': 'gemini-4-argon-medium'})
+
+    def test_warm_saved_session_clears_effort_when_model_changed_without_effort(self):
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': '1', 'steps': 2}
+        chat = self.b.chat_for('chat-sw', 'sw-1')
+        chat.model = 'gemini-4-hydrogen'
+        chat.effort = 'high'
+        self.b.warm({'chat': 'chat-sw', 'sessionId': 'sw-1', 'cwd': self.work, 'model': 'claude-opus-5-5', 'effort': None})
+        self.assertEqual(chat.model, 'claude-opus-5-5')
+        self.assertIsNone(chat.effort)
+
+    def test_save_and_load_history_persists_session_model(self):
+        self.b.save_history = self.orig_save_history
+        self.b.session_row = lambda sid: {'id': sid, 'cwd': self.work, 'title': 'Saved', 'preview': '', 'mtime': 1, 'stamp': 'st-1', 'steps': 2}
+        self.b.save_history('hist-1', [{'role': 'user', 'text': 'hi'}], self.work, 'claude-opus-5-5-medium')
+        loaded = self.b.load_history('hist-1')
+        self.assertEqual(loaded['model'], 'claude-opus-5-5-medium')
+        # Re-saving without a model preserves the saved model instead of clearing it.
+        self.b.save_history('hist-1', [{'role': 'user', 'text': 'hi'}], self.work, None)
+        loaded2 = self.b.load_history('hist-1')
+        self.assertEqual(loaded2['model'], 'claude-opus-5-5-medium')
+        # save_history_model updates the cached model in place.
+        self.b.save_history_model('hist-1', 'gemini-4-hydrogen-high')
+        self.assertEqual(self.b.load_history('hist-1')['model'], 'gemini-4-hydrogen-high')
 
     def test_voice_warm_backs_off_after_failure(self):
         vd = self.b.VoiceDictator()

@@ -25,7 +25,8 @@ final class Pickers extends Part {
 
     /** The model in use and its thinking level, as the box's pill shows them ("Opus 5.5 中等"). */
     String modelLabel() {
-        String name = null, value = agent.model;
+        Chat chat = app.current;
+        String name = null, value = agent.chatModel(chat);
         if (value.isEmpty()) {
             // agy's own choice: the model its "default" stands for, by that one's name.
             String resolved = "";
@@ -51,8 +52,46 @@ final class Pickers extends Part {
             }
             if (name == null) name = shortModel(value);
         }
-        String level = agent.effortsOf(agent.model).contains(agent.effortInUse()) ? effortName(agent.effortInUse()) : "";
+        String eff = agent.chatEffortInUse(chat);
+        String level = agent.effortsOf(value).contains(eff) ? effortName(eff) : "";
         return level.isEmpty() ? name : name + " " + level;
+    }
+
+    /** Picks a model for one conversation; also updates new-chat defaults when the conversation is unsent. */
+    void pickModel(Chat chat, String m) {
+        String pick = m == null ? "" : m;
+        if (chat == null) return;
+        String prevEffort = agent.chatEffort(chat);
+        chat.pickedModel = pick;
+        chat.pickedEffort = (!prevEffort.isEmpty() && !agent.effortsOf(pick).contains(prevEffort)) ? "" : prevEffort;
+        chat.modelRevision++;
+        if (chat.isUnsent()) {
+            agent.model = chat.pickedModel;
+            agent.effort = chat.pickedEffort;
+            prefs.edit().putString("model", agent.model).putString("effort", agent.effort).apply();
+        } else if (chat.sessionId != null) {
+            agent.saveSessionModel(chat.sessionId, chat.pickedModel, chat.pickedEffort);
+        }
+        app.screen.updateChrome();
+        if (!chat.running && app.link.linked) app.sender.opened(chat);
+    }
+
+    /** Picks a thinking level for one conversation; also updates new-chat defaults when unsent. */
+    void pickEffort(Chat chat, String e) {
+        String level = e == null ? "" : e;
+        if (chat == null) return;
+        chat.pickedModel = agent.chatModel(chat);
+        chat.pickedEffort = level;
+        chat.modelRevision++;
+        if (chat.isUnsent()) {
+            agent.model = chat.pickedModel;
+            agent.effort = chat.pickedEffort;
+            prefs.edit().putString("model", agent.model).putString("effort", agent.effort).apply();
+        } else if (chat.sessionId != null) {
+            agent.saveSessionModel(chat.sessionId, chat.pickedModel, chat.pickedEffort);
+        }
+        app.screen.updateChrome();
+        if (!chat.running && app.link.linked) app.sender.opened(chat);
     }
 
     /** The permission modes: id, name, what it does. */
@@ -176,13 +215,15 @@ final class Pickers extends Part {
     }
 
     void modelSheet() {
+        Chat chat = app.current;
+        String curModel = agent.chatModel(chat);
         Dialog sheet = sheets.sheet("模型", null);
         // Thinking: one segmented bar.
         LinearLayout bar = Ui.row(app);
         bar.setPadding(dp(4), dp(4), dp(4), dp(4));
         bar.setBackground(Ui.round(col(R.color.surface2), dp(20)));
-        String level = agent.effortInUse();
-        List<String> levels = agent.effortsOf(agent.model);
+        String level = agent.chatEffortInUse(chat);
+        List<String> levels = agent.effortsOf(curModel);
         for (String e : levels) {
             boolean on = e.equals(level);
             TextView b = Ui.text(app, effortName(e), 13f, on ? R.color.onSecondaryContainer : R.color.text2);
@@ -193,10 +234,8 @@ final class Pickers extends Part {
                 b.setBackground(Ui.round(col(R.color.secondaryContainer), dp(16)));
             }
             b.setOnClickListener(v -> {
-                agent.effort = e;
-                prefs.edit().putString("effort", agent.effort).apply();
+                pickEffort(chat, e);
                 sheet.dismiss();
-                app.screen.updateChrome();
             });
             bar.addView(b, new LinearLayout.LayoutParams(0, dp(36), 1));
         }
@@ -223,13 +262,10 @@ final class Pickers extends Part {
             String desc = cm.optString("description");
             String name = desc.contains(" · ") ? desc.substring(0, desc.indexOf(" · ")) : cm.optString("displayName", value);
             sheets.option(own, 0, name, cm.optString("provider", null), false, () -> {
-                agent.model = pick;
-                if (!agent.effort.isEmpty() && !agent.effortsOf(pick).contains(agent.effort)) agent.effort = "";
-                prefs.edit().putString("model", agent.model).putString("effort", agent.effort).apply();
+                pickModel(chat, pick);
                 sheet.dismiss();
-                app.screen.updateChrome();
             });
-            if (agent.model.equals(pick) || (agent.model.isEmpty() && (agent.defaultResolved(resolved) || pick.equals(agent.defaultModel)))) sheets.check(own);
+            if (curModel.equals(pick) || (curModel.isEmpty() && (agent.defaultResolved(resolved) || pick.equals(agent.defaultModel)))) sheets.check(own);
         }
         if (own != null) sheets.cardMargins(own, 0, 0, 0, 10);
         List<String> all = new ArrayList<>();
@@ -237,7 +273,7 @@ final class Pickers extends Part {
         for (String m : agent.models) if (!all.contains(m)) all.add(m);
         for (String m : usedModels()) if (!all.contains(m)) all.add(m);
         all.removeAll(listed);
-        String inUse = agent.model.isEmpty() ? agent.defaultModel : agent.model;
+        String inUse = curModel.isEmpty() ? agent.defaultModel : curModel;
         LinearLayout card = sheets.card(sheet);
         // Typed under 其他模型 and nowhere else (not the settings' list nor the default): those a long press may remove.
         List<String> typed = usedModels();
@@ -246,10 +282,8 @@ final class Pickers extends Part {
         for (String m : all) {
             boolean big = m.toLowerCase(Locale.ROOT).endsWith("[1m]");
             sheets.option(card, 0, shortModel(m), big ? "1M" : null, false, () -> {
-                agent.model = m;
-                prefs.edit().putString("model", agent.model).apply();
+                pickModel(chat, m);
                 sheet.dismiss();
-                app.screen.updateChrome();
             });
             // One typed under 其他模型 (not from the settings): a long press takes it off the list.
             if (typed.contains(m)) card.getChildAt(card.getChildCount() - 1).setOnLongClickListener(v -> {
@@ -270,9 +304,7 @@ final class Pickers extends Part {
                 used.remove(name);
                 used.add(0, name);
                 prefs.edit().putString("usedModels", new JSONArray(used.subList(0, Math.min(8, used.size()))).toString()).apply();
-                agent.model = name;
-                prefs.edit().putString("model", agent.model).apply();
-                app.screen.updateChrome();
+                pickModel(chat, name);
                 done.run();
             }, null);
         });
@@ -291,6 +323,10 @@ final class Pickers extends Part {
             if (agent.model.equals(m)) {
                 agent.model = "";
                 prefs.edit().putString("model", "").apply();
+            }
+            if (app.current != null && m.equals(app.current.pickedModel)) {
+                pickModel(app.current, "");
+            } else {
                 app.screen.updateChrome();
             }
             picker.dismiss();

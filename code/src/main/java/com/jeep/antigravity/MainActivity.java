@@ -194,8 +194,29 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
     Chat newChat() {
         Chat chat = new Chat(Chat.newKey());
         chat.cwd = agent.cwd.isEmpty() ? agent.defaultCwd : agent.cwd;
+        chat.pickedModel = agent.model;
+        chat.pickedEffort = agent.effort;
         chats.put(chat.key, chat);
         return chat;
+    }
+
+    /** Syncs a conversation's model and thinking level from a modelId reported by agy or saved history. */
+    void applyReportedModel(Chat chat, String rawModel, boolean fromTurnInit) {
+        if (chat == null || rawModel == null || rawModel.isEmpty()) return;
+        if (fromTurnInit) {
+            if (chat.modelRevision != chat.sentModelRevision) {
+                if (chat.sessionId != null && chat.pickedModel != null) {
+                    agent.saveSessionModel(chat.sessionId, chat.pickedModel, chat.pickedEffort);
+                }
+                return;
+            }
+        } else {
+            if (chat.pickedModel != null || chat.pickedEffort != null) return;
+        }
+        String[] parts = agent.splitModel(rawModel);
+        chat.pickedModel = parts[0];
+        chat.pickedEffort = parts[1];
+        if (chat.sessionId != null) agent.saveSessionModel(chat.sessionId, chat.pickedModel, chat.pickedEffort);
     }
 
     void switchTo(Chat chat) {
@@ -251,6 +272,7 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
             }
             target.load(data);
             if (!data.optString("cwd").isEmpty()) target.cwd = data.optString("cwd");
+            if (!data.isNull("model") && !data.optString("model").isEmpty()) applyReportedModel(target, data.optString("model"), false);
             if (current == target) { screen.adapter.show(target, true); screen.stick = true; renderNow(); }
         });
     }
@@ -265,6 +287,7 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
             if (status != 200 || target.running) return;
             target.load(data);
             if (!data.optString("cwd").isEmpty()) target.cwd = data.optString("cwd");
+            if (!data.isNull("model") && !data.optString("model").isEmpty()) applyReportedModel(target, data.optString("model"), false);
             if (current == target) { screen.adapter.show(target, false); renderNow(); }
         });
     }
@@ -288,6 +311,7 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
         if (sessionId != null && !sessionId.isEmpty()) {
             bySession.remove(sessionId);
             dropped.add(sessionId);
+            agent.dropSessionModel(sessionId);
         }
     }
 
@@ -307,6 +331,7 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
         chat.sessionId = sid;
         chat.cwd = agent.defaultCwd;
         chat.loaded = false;
+        agent.restoreSessionModel(chat);
         chats.put(key, chat);
         if (sid != null) bySession.put(sid, key);
         return chat;
@@ -327,12 +352,23 @@ public final class MainActivity extends AppCompatActivity implements Bridge.Even
         String kind = ev.optString("kind");
         JSONObject data = ev.optJSONObject("data");
         if ("cc".equals(kind) && data != null) {
-            if ("system".equals(data.optString("type")) && "init".equals(data.optString("subtype"))) keepWhatItOffers(data);
-            if (chat.apply(data)) {
+            boolean isInit = "system".equals(data.optString("type")) && "init".equals(data.optString("subtype"));
+            if (isInit) keepWhatItOffers(data);
+            boolean ended = chat.apply(data);
+            if (isInit && !data.isNull("model") && !data.optString("model").isEmpty()) {
+                applyReportedModel(chat, data.optString("model"), true);
+                if (chat == current) screen.updateChrome();
+            }
+            if (ended) {
                 drawer.loadSessions();
                 loadHistory(chat); // one not read yet (or since a gap) is read now that the turn is whole
             }
             if (chat.sessionId != null) bySession.put(chat.sessionId, chat.key);
+        } else if ("model".equals(kind)) {
+            if (data != null && !data.isNull("model") && !data.optString("model").isEmpty()) {
+                applyReportedModel(chat, data.optString("model"), false);
+                if (chat == current) screen.updateChrome();
+            }
         } else if ("title".equals(kind)) {
             if (data != null && !data.optString("title").isEmpty()) {
                 chat.title = data.optString("title"); // a short name made after the first turn
